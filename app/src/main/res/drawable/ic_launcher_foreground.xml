@@ -1,0 +1,43 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- radio body -->
+    <path
+        android:fillColor="#3DD6B3"
+        android:pathData="M30,44 L78,44 C82.4,44 86,47.6 86,52 L86,72 C86,76.4 82.4,80 78,80 L30,80 C25.6,80 22,76.4 22,72 L22,52 C22,47.6 25.6,44 30,44 Z"/>
+    <!-- antenna -->
+    <path
+        android:strokeColor="#3DD6B3"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,44 L72,26"/>
+    <path
+        android:fillColor="#EAF2FF"
+        android:pathData="M72,26 m-3,0 a3,3 0 1,1 6,0 a3,3 0 1,1 -6,0"/>
+    <!-- speaker grille -->
+    <path
+        android:fillColor="#0B1220"
+        android:fillAlpha="0.35"
+        android:pathData="M56,52 L78,52 C79.7,52 81,53.3 81,55 L81,73 C81,74.7 79.7,76 78,76 L56,76 C54.3,76 53,74.7 53,73 L53,55 C53,53.3 54.3,52 56,52 Z"/>
+    <!-- dial -->
+    <path
+        android:fillColor="#0B1220"
+        android:fillAlpha="0.35"
+        android:pathData="M38,62 m-9,0 a9,9 0 1,1 18,0 a9,9 0 1,1 -18,0"/>
+    <path
+        android:fillColor="#EAF2FF"
+        android:pathData="M38,62 m-3,0 a3,3 0 1,1 6,0 a3,3 0 1,1 -6,0"/>
+    <!-- dial ticks -->
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1.2" android:strokeLineCap="round" android:pathData="M38,55 L38,57"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1.2" android:strokeLineCap="round" android:pathData="M45,62 L43,62"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1.2" android:strokeLineCap="round" android:pathData="M38,69 L38,67"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1.2" android:strokeLineCap="round" android:pathData="M31,62 L33,62"/>
+    <!-- grille lines -->
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1" android:strokeAlpha="0.5" android:pathData="M58,57 L76,57"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1" android:strokeAlpha="0.5" android:pathData="M58,61 L76,61"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1" android:strokeAlpha="0.5" android:pathData="M58,65 L76,65"/>
+    <path android:strokeColor="#EAF2FF" android:strokeWidth="1" android:strokeAlpha="0.5" android:pathData="M58,69 L76,69"/>
+</vector>

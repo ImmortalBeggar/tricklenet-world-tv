@@ -1,0 +1,3 @@
+-keep class com.tera.radio.data.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

@@ -1,0 +1,1309 @@
+package com.tricklenet.tv.ui
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import com.tricklenet.tv.data.*
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), SETTINGS("Modes"), DOCTOR("Doctor"), ABOUT("About") }
+
+private const val TV_NOTIF_CHANNEL = "tv_playback"
+private const val TV_NOTIF_ID = 2201
+private const val TV_ACTION_PLAY_PAUSE = "com.tricklenet.tv.action.PLAY_PAUSE"
+private const val TV_ACTION_STOP = "com.tricklenet.tv.action.STOP"
+
+private const val TTS_NOTIF_CHANNEL = "tv_tts"
+private const val TTS_NOTIF_ID = 2202
+private const val TTS_ACTION_PAUSE_RESUME = "com.tricklenet.tv.action.TTS_PAUSE_RESUME"
+private const val TTS_ACTION_STOP = "com.tricklenet.tv.action.TTS_STOP"
+private const val TTS_ACTION_BACK = "com.tricklenet.tv.action.TTS_BACK"
+private const val TTS_ACTION_FORWARD = "com.tricklenet.tv.action.TTS_FORWARD"
+
+class HomeActivity : ComponentActivity() {
+    private var player: ExoPlayer? = null
+    private val playerStatus = mutableStateOf("")
+    private val isPlayingState = mutableStateOf(false)
+    private var playbackFailed = false
+    private var nowTitle: String = "Tricklenet World TV"
+    private var nowDetail: String = ""
+    private var tts: TextToSpeech? = null
+    private var ttsChunks: List<String> = emptyList()
+    private var ttsIndex: Int = 0
+    private var ttsSpeaking: Boolean = false
+    private var ttsPaused: Boolean = false
+    private val ttsStatus = mutableStateOf("TTS idle")
+    private val ttsActive = mutableStateOf(false)
+
+    private val notifActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                TV_ACTION_PLAY_PAUSE -> {
+                    val p = player ?: return
+                    if (p.isPlaying) p.pause() else p.play()
+                }
+                TV_ACTION_STOP -> {
+                    val p = player ?: return
+                    p.pause(); p.stop(); p.clearMediaItems()
+                    NotificationManagerCompat.from(this@HomeActivity).cancel(TV_NOTIF_ID)
+                    isPlayingState.value = false
+                    playerStatus.value = "Stopped"
+                }
+                TTS_ACTION_PAUSE_RESUME -> if (ttsPaused) resumeTts() else pauseTts()
+                TTS_ACTION_STOP -> stopTts()
+                TTS_ACTION_BACK -> ttsBack15s()
+                TTS_ACTION_FORWARD -> ttsForward15s()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val repo = VideoRepository(applicationContext)
+        val exo = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(repo.mediaDataSourceFactory()))
+            .build()
+        exo.setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
+        player = exo
+        tts = TextToSpeech(this) { /* ready later */ }
+        createNotifChannel()
+        if (Build.VERSION.SDK_INT >= 33) {
+            try { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101) } catch (_: Exception) {}
+        }
+        val filter = IntentFilter().apply {
+            addAction(TV_ACTION_PLAY_PAUSE); addAction(TV_ACTION_STOP)
+            addAction(TTS_ACTION_PAUSE_RESUME); addAction(TTS_ACTION_STOP); addAction(TTS_ACTION_BACK); addAction(TTS_ACTION_FORWARD)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(notifActionReceiver, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(notifActionReceiver, filter)
+        exo.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                playbackFailed = true
+                val cause = error.cause?.message?.take(100).orEmpty()
+                playerStatus.value = "Playback error: ${error.errorCodeName} - ${error.message?.take(100).orEmpty()} $cause"
+                updatePlaybackNotification(exo.isPlaying)
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (!playbackFailed) playerStatus.value = when (state) {
+                    Player.STATE_BUFFERING -> "Buffering..."
+                    Player.STATE_READY -> if (exo.isPlaying) "Playing" else "Paused / Ready"
+                    Player.STATE_ENDED -> "Playback finished"
+                    else -> "Player idle"
+                }
+                updatePlaybackNotification(exo.isPlaying)
+            }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                isPlayingState.value = isPlaying
+                if (isPlaying) playerStatus.value = "Playing"
+                updatePlaybackNotification(isPlaying)
+            }
+        })
+
+        setContent {
+            val scope = rememberCoroutineScope()
+            val ctx = LocalContext.current
+            var tab by remember { mutableStateOf(Tab.HOME) }
+
+            val mode by repo.playbackMode.collectAsState(initial = PlaybackMode.DIRECT)
+            val preset by repo.preset.collectAsState(initial = "2G")
+            val captions by repo.captions.collectAsState(initial = CaptionProfile(false, "English"))
+            val audioOnly by repo.audioOnly.collectAsState(initial = false)
+            val resolution by repo.resolution.collectAsState(initial = ResolutionMode.P144)
+            val renderMode by repo.renderMode.collectAsState(initial = RenderMode.NORMAL)
+            val frameSkip by repo.frameSkip.collectAsState(initial = FrameSkip.NONE)
+            val speed by repo.speed.collectAsState(initial = 0.75f)
+            val audioCodec by repo.audioCodec.collectAsState(initial = AudioCodecPref.OPUS_16K)
+            val relayUrl by repo.relayUrl.collectAsState(initial = "")
+            val companionUrl by repo.companionUrl.collectAsState(initial = "")
+            val favorites by repo.favorites.collectAsState(initial = emptyList())
+            val recents by repo.recents.collectAsState(initial = emptyList())
+            val history by repo.searchHistory.collectAsState(initial = emptyList())
+
+            var query by remember { mutableStateOf("") }
+            var searchMode by remember { mutableStateOf(SearchMode.NAME) }
+            var results by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+            var loading by remember { mutableStateOf(false) }
+            var status by remember { mutableStateOf("Ready. 2G-friendly defaults on.") }
+            var nowPlaying by remember { mutableStateOf<VideoItem?>(null) }
+            var streamTitle by remember { mutableStateOf("") }
+            var streamDesc by remember { mutableStateOf("") }
+            var captionTracks by remember { mutableStateOf<List<CaptionTrack>>(emptyList()) }
+            var selectedCaption by remember { mutableStateOf<String?>(null) }
+            var showPlayer by remember { mutableStateOf(false) }
+            var isFavorite by remember { mutableStateOf(false) }
+            var lastResolvedUrl by remember { mutableStateOf("") }
+            var lastResolvedHost by remember { mutableStateOf("") }
+            var probeResult by remember { mutableStateOf("") }
+            var infoText by remember { mutableStateOf<VideoRepository.VideoInfoText?>(null) }
+            var transcriptText by remember { mutableStateOf("") }
+            var transcriptLoading by remember { mutableStateOf(false) }
+
+            fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+
+            fun playItem(item: VideoItem) {
+                scope.launch {
+                    loading = true
+                    playerStatus.value = ""
+                    playbackFailed = false
+                    status = "Resolving streams..."
+                    nowPlaying = item
+                    showPlayer = true
+                    tab = Tab.HOME
+                    try {
+                        val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                        val directUrl = if (item.url.startsWith("http") && !item.url.contains("youtube.com/watch")) item.url else null
+                        val info = if (directUrl != null) {
+                            StreamInfo(directUrl, directUrl, item.title)
+                        } else {
+                            repo.fetchStreams(id)
+                        }
+                        if (info == null) {
+                            status = "Could not resolve stream. Details: ${repo.resolveDiagnostics()}"
+                            toast("Could not resolve stream - see details above")
+                            loading = false
+                            return@launch
+                        }
+                        val profile = repo.currentProfile()
+                        val picked = repo.pickVideoUrl(info, profile)
+                        if (picked == null) {
+                            status = "No playable stream found for this video."
+                            toast(status)
+                            loading = false
+                            return@launch
+                        }
+                        val finalUrl = repo.applyRelay(picked, profile, relayUrl, companionUrl)
+                        lastResolvedUrl = finalUrl
+                        lastResolvedHost = runCatching { Uri.parse(finalUrl).host ?: "" }.getOrDefault("")
+                        TvLog.add("PLAY", "picked host=${runCatching { Uri.parse(picked).host }.getOrNull()} finalHost=$lastResolvedHost len=${finalUrl.length}")
+                        TvLog.add("PLAY", "urlHasN=${finalUrl.contains("&n=") || finalUrl.contains("?n=")} urlHasSig=${finalUrl.contains("sig=") || finalUrl.contains("lsig=")} ip=${runCatching { Uri.parse(finalUrl).getQueryParameter("ip")?.take(18) }.getOrNull()}")
+                        streamTitle = info.title.ifBlank { item.title }
+                        streamDesc = info.description.take(1200)
+                        captionTracks = info.captions
+                        selectedCaption = null
+                        isFavorite = repo.isFavorite(item.id)
+                        infoText = VideoRepository.VideoInfoText(info.title, info.description, info.captions, hasVideo = info.videoUrl != null, hasAudio = info.audioUrl != null)
+                        transcriptText = ""
+                        nowTitle = streamTitle
+                        nowDetail = if (profile.audioOnly || profile.resolution == ResolutionMode.AUDIO_ONLY) "Audio only • Tricklenet TV" else "Video • Tricklenet TV"
+
+                        val media = MediaItem.fromUri(Uri.parse(finalUrl))
+                        exo.setMediaItem(media)
+                        exo.prepare()
+                        exo.playWhenReady = true
+                        exo.playbackParameters = androidx.media3.common.PlaybackParameters(profile.speed)
+                        repo.addRecent(item.copy(title = streamTitle))
+                        status = "Playing: $streamTitle (${if (profile.audioOnly || profile.resolution == ResolutionMode.AUDIO_ONLY) "audio" else "video"})"
+                        updatePlaybackNotification(true)
+                    } catch (e: Exception) {
+                        val msg = e.message ?: "unknown error"
+                        TvLog.add("PLAY", "exception ${e.javaClass.simpleName}: ${msg.take(160)}")
+                        // One automatic retry for transient/stale-URL 403s (YouTube direct mode only).
+                        val canRetry = msg.contains("403") && (item.url.contains("youtube.com/watch") || item.url.startsWith("/") || repo.extractVideoId(item.url) != null)
+                        if (canRetry) {
+                            status = "Got 403, refreshing stream URL once..."
+                            TvLog.add("PLAY", "retrying resolve after 403")
+                            try {
+                                val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                                val profile2 = repo.currentProfile()
+                                val info2 = repo.fetchStreams(vid)
+                                val picked2 = info2?.let { repo.pickVideoUrl(it, profile2) }
+                                if (picked2 != null) {
+                                    val final2 = repo.applyRelay(picked2, profile2, relayUrl, companionUrl)
+                                    lastResolvedUrl = final2
+                                    lastResolvedHost = runCatching { Uri.parse(final2).host ?: "" }.getOrDefault("")
+                                    TvLog.add("PLAY", "retry finalHost=$lastResolvedHost len=${final2.length}")
+                                    exo.setMediaItem(MediaItem.fromUri(Uri.parse(final2)))
+                                    exo.prepare()
+                                    exo.playWhenReady = true
+                                    status = "Retrying playback after 403..."
+                                } else {
+                                    status = "Play failed after 403 retry: no stream. ${repo.resolveDiagnostics()}"
+                                    toast(status)
+                                }
+                            } catch (e2: Exception) {
+                                TvLog.add("PLAY", "retry exception ${e2.javaClass.simpleName}: ${e2.message?.take(120)}")
+                                status = "Play failed: $msg (retry: ${e2.message?.take(80)})"
+                                toast(status)
+                            }
+                        } else {
+                            status = "Play failed: $msg"
+                            toast(status)
+                        }
+                    } finally {
+                        loading = false
+                    }
+                }
+            }
+
+            fun doWebSearch() {
+                val raw = query.trim()
+                if (raw.isBlank()) { toast("Enter a search term"); return }
+                scope.launch {
+                    loading = true
+                    status = "Searching web for non-YouTube links..."
+                    try {
+                        val list = repo.searchWebVideoLinks(raw)
+                        results = list
+                        status = if (list.isEmpty()) "No web video links found." else "Found ${list.size} web links."
+                        if (list.isEmpty()) toast(status)
+                    } catch (e: Exception) {
+                        status = "Web search failed: ${e.message?.take(120)}"
+                        toast(status)
+                    } finally { loading = false }
+                }
+            }
+
+            fun doSearch(q: String = query) {
+                val qq = q.trim()
+                if (qq.isBlank()) { toast("Enter a search query"); return }
+                scope.launch {
+                    loading = true
+                    status = "Searching..."
+                    try {
+                        val r = repo.search(qq, searchMode)
+                        results = r
+                        repo.addSearchHistory(qq, searchMode)
+                        status = if (r.isEmpty()) "No results. Try another query or mode." else "Found ${r.size} results."
+                        if (r.isEmpty()) toast(status)
+                    } catch (e: Exception) {
+                        status = "Search failed: ${e.message}"
+                        toast(status)
+                    } finally {
+                        loading = false
+                    }
+                }
+            }
+
+            MaterialTheme(colorScheme = darkColorScheme(
+                primary = Color(0xFF7DD3FC),
+                secondary = Color(0xFF86EFAC),
+                background = Color(0xFF0B1220),
+                surface = Color(0xFF121B2E),
+                onBackground = Color(0xFFE6EDF7),
+                onSurface = Color(0xFFE6EDF7),
+            )) {
+                Scaffold(
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Column {
+                                    Text("Tricklenet World TV 🌍💦📺", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                    Text("2G-friendly YouTube/Video • series: Tricklenet", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF121B2E))
+                        )
+                    },
+                    bottomBar = {
+                        NavigationBar(containerColor = Color(0xFF121B2E)) {
+                            NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("Home") })
+                            NavigationBarItem(selected = tab == Tab.SEARCH, onClick = { tab = Tab.SEARCH }, icon = { Icon(Icons.Default.Search, null) }, label = { Text("Search") })
+                            NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Modes") })
+                            NavigationBarItem(selected = tab == Tab.DOCTOR, onClick = { tab = Tab.DOCTOR }, icon = { Icon(Icons.Default.Search, null) }, label = { Text("Doctor") })
+                            NavigationBarItem(selected = tab == Tab.ABOUT, onClick = { tab = Tab.ABOUT }, icon = { Icon(Icons.Default.Tv, null) }, label = { Text("About") })
+                        }
+                    }
+                ) { padding ->
+                    Column(
+                        modifier = Modifier
+                            .padding(padding)
+                            .fillMaxSize()
+                            .background(Color(0xFF0B1220))
+                    ) {
+                        if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        // Status strip
+                        Text(
+                            if (playerStatus.value.isNotBlank()) "${playerStatus.value} | ${status.take(120)}" else status,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            fontSize = 12.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            color = Color(0xFF9BE7A8)
+                        )
+
+                        when (tab) {
+                            Tab.HOME -> HomeTab(
+                                showPlayer = showPlayer,
+                                exo = exo,
+                                playerPlaying = isPlayingState.value,
+                                nowPlaying = nowPlaying,
+                                streamTitle = streamTitle,
+                                streamDesc = streamDesc,
+                                infoText = infoText,
+                                transcriptText = transcriptText,
+                                transcriptLoading = transcriptLoading,
+                                captionTracks = captionTracks,
+                                selectedCaption = selectedCaption,
+                                audioOnly = audioOnly || resolution == ResolutionMode.AUDIO_ONLY || renderMode == RenderMode.UNICODE || renderMode == RenderMode.DOTMATRIX,
+                                renderMode = renderMode,
+                                isFavorite = isFavorite,
+                                onToggleFavorite = {
+                                    val item = nowPlaying ?: return@HomeTab
+                                    scope.launch { repo.toggleFavorite(item); isFavorite = repo.isFavorite(item.id) }
+                                },
+                                onSelectCaption = { track ->
+                                    selectedCaption = track.code
+                                    val lang = track.code
+                                    scope.launch { repo.setCaptions(true, lang) }
+                                    toast("Caption selected: ${track.label}. Fetch transcript to view text.")
+                                },
+                                onFetchInfo = {
+                                    val item = nowPlaying ?: return@HomeTab
+                                    scope.launch {
+                                        loading = true
+                                        status = "Fetching video info..."
+                                        val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                                        val info = repo.fetchVideoInfoOnly(id)
+                                        if (info != null) {
+                                            infoText = info
+                                            captionTracks = info.captions
+                                            streamDesc = info.description.take(1200)
+                                            status = "Info loaded. Captions: ${info.captions.size}"
+                                        } else {
+                                            status = "Could not fetch video info."
+                                            toast(status)
+                                        }
+                                        loading = false
+                                    }
+                                },
+                                onFetchTranscript = {
+                                    val item = nowPlaying
+                                    if (item == null) { toast("Play/select a video first"); return@HomeTab }
+                                    val track = captionTracks.firstOrNull { it.code == selectedCaption } ?: captionTracks.firstOrNull()
+                                    scope.launch {
+                                        transcriptLoading = true
+                                        status = "Fetching full transcript${if (track!=null) " (${track.label})" else ""}..."
+                                        val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                                        transcriptText = repo.fetchTranscript(id, track)
+                                        transcriptLoading = false
+                                        status = if (transcriptText.startsWith("(")) "Transcript not available" else "Transcript loaded (${transcriptText.length} chars)"
+                                    }
+                                },
+                                ttsStatus = ttsStatus.value,
+                                ttsPaused = ttsPaused,
+                                ttsActive = ttsActive.value,
+                                onReadAloud = {
+                                    val text = transcriptText.ifBlank { streamDesc }
+                                    if (text.isBlank()) { toast("No transcript/description to read") }
+                                    else { startTts(text); toast("🔊 Reading via phone TTS (offline engine)") }
+                                },
+                                onPauseResumeTts = { if (ttsPaused) resumeTts() else pauseTts() },
+                                onStopReadAloud = { stopTts(); toast("TTS stopped") },
+                                onTtsBack = { ttsBack15s() },
+                                onTtsForward = { ttsForward15s() },
+                                onOpenExternal = {
+                                    val item = nowPlaying ?: return@HomeTab
+                                    val url = "https://m.youtube.com${if (item.url.startsWith("/")) item.url else "/watch?v=${item.id}"}"
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                },
+                                recents = recents,
+                                onPlay = { playItem(it) }
+                            )
+                            Tab.SEARCH -> SearchTab(
+                                query = query,
+                                onQuery = { query = it },
+                                searchMode = searchMode,
+                                onMode = { searchMode = it },
+                                onSearch = { doSearch() },
+                                onWebSearch = { doWebSearch() },
+                                results = results,
+                                history = history,
+                                onHistoryClick = { query = it.query; searchMode = it.mode; doSearch(it.query) },
+                                onClearHistory = { scope.launch { repo.clearHistory(); toast("History cleared") } },
+                                onPlay = { playItem(it) }
+                            )
+                            Tab.SETTINGS -> SettingsTab(
+                                mode, preset, captions, audioOnly, resolution, renderMode, frameSkip, speed, audioCodec, relayUrl, companionUrl,
+                                onApplyPreset = { scope.launch { repo.applyPreset(it); status = "Preset applied: $it" } },
+                                onMode = { scope.launch { repo.setPlaybackMode(it) } },
+                                onCaptions = { en, lang -> scope.launch { repo.setCaptions(en, lang) } },
+                                onAudioOnly = { scope.launch { repo.setAudioOnly(it) } },
+                                onResolution = { scope.launch { repo.setResolution(it) } },
+                                onRenderMode = { scope.launch { repo.setRenderMode(it) } },
+                                onFrameSkip = { scope.launch { repo.setFrameSkip(it) } },
+                                onSpeed = { scope.launch { repo.setSpeed(it) } },
+                                onAudioCodec = { scope.launch { repo.setAudioCodec(it) } },
+                                onRelayUrl = { scope.launch { repo.setRelayUrl(it) } },
+                                onCompanionUrl = { scope.launch { repo.setCompanionUrl(it) } },
+                                favorites = favorites,
+                                onPlayFavorite = { playItem(it) },
+                            )
+                            Tab.DOCTOR -> DoctorTab(
+                                diagnostics = repo.resolveDiagnostics(),
+                                logText = TvLog.tail(120),
+                                lastResolvedHost = lastResolvedHost,
+                                lastResolvedUrl = lastResolvedUrl,
+                                probeResult = probeResult,
+                                onProbe = {
+                                    val u = lastResolvedUrl
+                                    if (u.isBlank()) {
+                                        probeResult = "No resolved URL yet. Play a video first."
+                                        toast(probeResult)
+                                    } else {
+                                        scope.launch {
+                                            probeResult = "Probing..."
+                                            val r = repo.probeUrl(u)
+                                            probeResult = "HTTP ${r.httpCode} ok=${r.ok} type=${r.contentType} len=${r.contentLength} host=${r.finalHost} ${r.error}"
+                                            status = probeResult
+                                        }
+                                    }
+                                },
+                                onCopy = {
+                                    val text = repo.exportDebugReport() + "\n\nlastResolvedUrl=${lastResolvedUrl}\nlastResolvedHost=${lastResolvedHost}\nprobe=${probeResult}\napp=${packageManager.getPackageInfo(packageName,0).versionName}\n"
+                                    val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Tricklenet TV debug", text))
+                                    toast("Debug report copied")
+                                },
+                                onClear = { TvLog.clear(); probeResult = ""; toast("Logs cleared") },
+                                onOpenVlc = {
+                                    val u = lastResolvedUrl
+                                    if (u.isBlank()) { toast("No resolved URL yet. Play a video first.") }
+                                    else {
+                                        val ok = openInVlc(ctx, u)
+                                        toast(if (ok) "Opened in VLC" else "Could not open VLC (is it installed?)")
+                                    }
+                                },
+                                onCopyUrl = {
+                                    val u = lastResolvedUrl
+                                    if (u.isBlank()) { toast("No resolved URL yet.") }
+                                    else {
+                                        val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Tricklenet TV stream URL", u))
+                                        toast("Stream URL copied")
+                                    }
+                                },
+                            )
+                            Tab.ABOUT -> AboutTab()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val p = player ?: return
+        if (p.isPlaying && p.videoFormat != null) {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Intentionally do not pause here: allows background audio when user leaves app/screen off.
+        // (Full foreground-service notification playback is a future hardening step.)
+    }
+
+
+@Composable
+private fun HomeTab(
+    showPlayer: Boolean,
+    exo: ExoPlayer,
+    playerPlaying: Boolean,
+    nowPlaying: VideoItem?,
+    streamTitle: String,
+    streamDesc: String,
+    infoText: VideoRepository.VideoInfoText?,
+    transcriptText: String,
+    transcriptLoading: Boolean,
+    captionTracks: List<CaptionTrack>,
+    selectedCaption: String?,
+    audioOnly: Boolean,
+    renderMode: RenderMode,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
+    onSelectCaption: (CaptionTrack) -> Unit,
+    onFetchInfo: () -> Unit,
+    onFetchTranscript: () -> Unit,
+    ttsStatus: String,
+    ttsPaused: Boolean,
+    ttsActive: Boolean,
+    onReadAloud: () -> Unit,
+    onPauseResumeTts: () -> Unit,
+    onStopReadAloud: () -> Unit,
+    onTtsBack: () -> Unit,
+    onTtsForward: () -> Unit,
+    onOpenExternal: () -> Unit,
+    recents: List<VideoItem>,
+    onPlay: (VideoItem) -> Unit,
+) {
+    val context = LocalContext.current
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("Now Playing", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC))
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showPlayer && !audioOnly) {
+                        AndroidView(
+                            factory = { c ->
+                                PlayerView(c).apply {
+                                    this.player = exo
+                                    useController = true
+                                }
+                            },
+                            update = { it.player = exo },
+                            modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF0A0F1A)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Default.Tv, null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(40.dp))
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    when {
+                                        !showPlayer -> "Search and play a video"
+                                        audioOnly -> "Audio-only mode (saving data)"
+                                        renderMode == RenderMode.DOTMATRIX -> "Dot-matrix mode: audio playing + low-data placeholder"
+                                        renderMode == RenderMode.UNICODE -> "Unicode/ASCII mode: audio playing + text view"
+                                        renderMode == RenderMode.BW -> "B/W mode (player filter limited on this build; audio/video plays)"
+                                        else -> "Playing"
+                                    },
+                                    color = Color(0xFF9FB0C9), fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Text(nowPlaying?.title ?: "No video selected", fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (nowPlaying != null) {
+                        Text("${nowPlaying.uploader}  ${nowPlaying.duration}  ${nowPlaying.views}", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AssistChip(onClick = {}, label = { Text(if (playerPlaying) "● Playing" else "● Paused/Ready") })
+                        AssistChip(onClick = {}, label = { Text(if (audioOnly) "Audio-only" else "Video") })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { if (exo.isPlaying) exo.pause() else exo.play() },
+                            enabled = showPlayer,
+                            colors = ButtonDefaults.buttonColors(containerColor = if (playerPlaying) Color(0xFF1D4ED8) else Color(0xFF2563EB))
+                        ) {
+                            Icon(if (playerPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null)
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (playerPlaying) "Pause" else "Play")
+                        }
+                        OutlinedButton(onClick = onToggleFavorite, enabled = nowPlaying != null) {
+                            Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, null)
+                            Spacer(Modifier.width(4.dp)); Text(if (isFavorite) "Saved" else "Save")
+                        }
+                        OutlinedButton(onClick = onOpenExternal, enabled = nowPlaying != null) { Text("YouTube") }
+                    }
+                    Text("📝 Text-first (best for 10–20 kbps)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color(0xFF9BE7A8))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        ActionPill("ℹ️ Info", onFetchInfo, enabled = nowPlaying != null)
+                        ActionPill(if (transcriptLoading) "⏳ Fetching..." else "📄 Transcript", onFetchTranscript, enabled = nowPlaying != null && !transcriptLoading)
+                        ActionPill("🔊 Read aloud", onReadAloud, enabled = transcriptText.isNotBlank() || streamDesc.isNotBlank())
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        ActionPill("⏪ Back", onTtsBack, enabled = ttsActive || ttsPaused || transcriptText.isNotBlank())
+                        ActionPill(if (ttsPaused) "▶️ Resume" else "⏸ Pause", onPauseResumeTts, enabled = ttsActive || ttsPaused)
+                        ActionPill("⏩ Forward", onTtsForward, enabled = ttsActive || ttsPaused || transcriptText.isNotBlank())
+                        ActionPill("⏹ Stop", onStopReadAloud, enabled = ttsActive || ttsPaused)
+                    }
+                    Text("TTS: ${ttsStatus} • Uses your phone's TTS engine (offline if an offline voice is installed).", fontSize = 11.sp, color = Color(0xFFB8C7DD))
+                    if (streamDesc.isNotBlank()) {
+                        Text("Description", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(streamDesc, fontSize = 12.sp, color = Color(0xFFD7E2F2), maxLines = 6, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (infoText != null) {
+                        Text("Video info (text)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Title: ${infoText.title}", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+                        Text("Audio: ${infoText.hasAudio} • Video: ${infoText.hasVideo} • Captions: ${infoText.captions.size}", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                    }
+                    if (transcriptText.isNotBlank()) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Transcript (${transcriptText.length} chars)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            TextButton(onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("transcript", transcriptText))
+                                Toast.makeText(context, "Transcript copied", Toast.LENGTH_SHORT).show()
+                            }) { Text("Copy") }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 80.dp, max = 260.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF0A1222))
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        ) {
+                            Text(transcriptText, fontSize = 12.sp, color = Color(0xFFD7E2F2), lineHeight = 18.sp)
+                        }
+                        Text("Tip: on 10–20 kbps, transcript/info is the cheapest way to understand a video before playing.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                    }
+                }
+            }
+        }
+
+        if (captionTracks.isNotEmpty()) {
+            item { Text("Captions / Language", fontWeight = FontWeight.Bold, fontSize = 15.sp) }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    captionTracks.take(12).forEach { track ->
+                        val selected = selectedCaption == track.code
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectCaption(track) },
+                            label = { Text("${track.label} (${track.code})") }
+                        )
+                    }
+                    Text("Tip: caption selection is saved in profile. Low-data mode may prefer audio-only.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                }
+            }
+        }
+
+        item { Spacer(Modifier.height(4.dp)); Text("Recent", fontWeight = FontWeight.Bold, fontSize = 15.sp) }
+        if (recents.isEmpty()) {
+            item { Text("No recent videos yet. Search and play something.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+        } else {
+            items(recents.take(10), key = { it.id + it.url }) { item ->
+                VideoRow(item = item, onPlay = { onPlay(item) })
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable { onPlay() },
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF22314F)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.PlayArrow, null, tint = Color(0xFF7DD3FC)) }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(
+                    listOf(item.uploader, item.duration, item.views).filter { it.isNotBlank() }.joinToString(" • "),
+                    fontSize = 11.sp, color = Color(0xFF9FB0C9), maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchTab(
+    query: String,
+    onQuery: (String) -> Unit,
+    searchMode: SearchMode,
+    onMode: (SearchMode) -> Unit,
+    onSearch: () -> Unit,
+    onWebSearch: () -> Unit,
+    results: List<VideoItem>,
+    history: List<SearchEntry>,
+    onHistoryClick: (SearchEntry) -> Unit,
+    onClearHistory: () -> Unit,
+    onPlay: (VideoItem) -> Unit,
+) {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("🔎 Search videos", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC)) }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                SearchMode.entries.forEach { m ->
+                    FilterChip(selected = searchMode == m, onClick = { onMode(m) }, label = { Text(m.label) })
+                }
+            }
+        }
+        item {
+            OutlinedTextField(
+                value = query, onValueChange = onQuery, modifier = Modifier.fillMaxWidth(),
+                label = { Text("Search / URL") }, placeholder = { Text(searchMode.hint) }, singleLine = true
+            )
+        }
+        item {
+            Button(onClick = onSearch, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Search, null); Spacer(Modifier.width(6.dp)); Text("▶ Search (YouTube/URL)")
+            }
+        }
+        item {
+            OutlinedButton(onClick = onWebSearch, modifier = Modifier.fillMaxWidth()) {
+                Text("🌐 Find non-YouTube video links (web)")
+            }
+        }
+        item {
+            Text("Web search is a separate low-data option for non-YouTube links (news/podcasts/sites). Some links may be webpages, not direct playable video files.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        }
+        if (history.isNotEmpty()) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Recent searches", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onClearHistory) { Text("Clear") }
+                }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    history.take(6).forEach { h ->
+                        AssistChip(onClick = { onHistoryClick(h) }, label = { Text("${h.mode.label}: ${h.query}", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                    }
+                }
+            }
+        }
+        item { Text("Results", fontWeight = FontWeight.Bold, fontSize = 15.sp) }
+        if (results.isEmpty()) {
+            item { Text("No results yet.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+        } else {
+            items(results, key = { it.id + it.url }) { item -> VideoRow(item, onPlay = { onPlay(item) }) }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsTab(
+    mode: PlaybackMode,
+    preset: String,
+    captions: CaptionProfile,
+    audioOnly: Boolean,
+    resolution: ResolutionMode,
+    renderMode: RenderMode,
+    frameSkip: FrameSkip,
+    speed: Float,
+    audioCodec: AudioCodecPref,
+    relayUrl: String,
+    companionUrl: String,
+    onApplyPreset: (String) -> Unit,
+    onMode: (PlaybackMode) -> Unit,
+    onCaptions: (Boolean, String) -> Unit,
+    onAudioOnly: (Boolean) -> Unit,
+    onResolution: (ResolutionMode) -> Unit,
+    onRenderMode: (RenderMode) -> Unit,
+    onFrameSkip: (FrameSkip) -> Unit,
+    onSpeed: (Float) -> Unit,
+    onAudioCodec: (AudioCodecPref) -> Unit,
+    onRelayUrl: (String) -> Unit,
+    onCompanionUrl: (String) -> Unit,
+    favorites: List<VideoItem>,
+    onPlayFavorite: (VideoItem) -> Unit,
+) {
+    var relayText by remember(relayUrl) { mutableStateOf(relayUrl) }
+    var companionText by remember(companionUrl) { mutableStateOf(companionUrl) }
+    var langText by remember(captions.language) { mutableStateOf(captions.language) }
+
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("Modes & Tricklenet 💦 options", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC)) }
+
+        item { SectionCard("Preset (quick setup)") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                listOf("Normal", "2G", "Tricklenet 💦").forEach { p ->
+                    FilterChip(selected = preset == p, onClick = { onApplyPreset(p) }, label = { Text(p) })
+                }
+            }
+            Text("2G is default. Tricklenet 💦 = max data saving (audio/unicode/skip).", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        } }
+
+        item { SectionCard("Playback mode (3 ways)") {
+            PlaybackMode.entries.forEach { m ->
+                Row(modifier = Modifier.fillMaxWidth().clickable { onMode(m) }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = mode == m, onClick = { onMode(m) })
+                    Column { Text(m.label, fontWeight = FontWeight.Medium); Text(m.desc, fontSize = 11.sp, color = Color(0xFF9FB0C9)) }
+                }
+            }
+        } }
+
+        if (mode == PlaybackMode.GSHELL_WIZARD) {
+            item { SectionCard("gshell routing wizard (newbie-friendly)") {
+                Text("1) Install Termux + gshell/tnet on a relay device (or this phone).", fontSize = 12.sp)
+                Text("2) Make sure the node can fetch YouTube (run tnet on the node).", fontSize = 12.sp)
+                Text("3) Start a simple relay endpoint that accepts ?url=... (your tnet/gshell node).", fontSize = 12.sp)
+                Text("4) Paste relay base URL below. The app will send requested media URL + low-data options.", fontSize = 12.sp)
+                OutlinedTextField(value = relayText, onValueChange = { relayText = it }, label = { Text("Relay base URL (e.g. http://100.x.x.x:8080/fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Button(onClick = { onRelayUrl(relayText) }) { Text("Save relay URL") }
+                Text("Tip: use Tailscale/gshell address. Leave blank to fall back to direct.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            } }
+        }
+
+        if (mode == PlaybackMode.COMPANION) {
+            item { SectionCard("Companion server (companion APK/phone)") {
+                Text("1) Install Tricklenet companion server APK on another phone.", fontSize = 12.sp)
+                Text("2) Connect both phones (hotspot/Tailscale/LAN).", fontSize = 12.sp)
+                Text("3) Start server on companion and copy its URL.", fontSize = 12.sp)
+                Text("4) Paste it below. Companion compresses & sends only requested content.", fontSize = 12.sp)
+                OutlinedTextField(value = companionText, onValueChange = { companionText = it }, label = { Text("Companion URL (e.g. http://192.168.43.1:8080/fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Button(onClick = { onCompanionUrl(companionText) }) { Text("Save companion URL") }
+                Text("Companion server APK is a separate module (same Tricklenet series). This app can use it now by URL.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            } }
+        }
+
+        item { SectionCard("Captions / Language") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Captions preference (saved)", modifier = Modifier.weight(1f))
+                Switch(checked = captions.enabled, onCheckedChange = { onCaptions(it, langText) })
+            }
+            OutlinedTextField(value = langText, onValueChange = { langText = it; onCaptions(captions.enabled, it) }, label = { Text("Language (English / hindi / others)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            Text("Note: in this build caption language is saved and transcript text can be fetched on Home. Rendered subtitle overlay on the video player is still limited.", fontSize = 11.sp, color = Color(0xFFFFD38A))
+        } }
+
+        item { SectionCard("Audio / Data saving") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Audio only", modifier = Modifier.weight(1f))
+                Switch(checked = audioOnly, onCheckedChange = onAudioOnly)
+            }
+            Text("Audio codec preference", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                AudioCodecPref.entries.forEach { c -> FilterChip(selected = audioCodec == c, onClick = { onAudioCodec(c) }, label = { Text(c.label) }) }
+            }
+            Text("Speed: ${"%.2f".format(speed)}x", fontSize = 12.sp)
+            Slider(value = speed, onValueChange = onSpeed, valueRange = 0.5f..2.0f, steps = 5)
+        } }
+
+        item { SectionCard("Resolution / Rendering / Frame skip") {
+            Text("Resolution", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                ResolutionMode.entries.forEach { r -> FilterChip(selected = resolution == r, onClick = { onResolution(r) }, label = { Text(r.label) }) }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Render mode (Tricklenet 💦)", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                RenderMode.entries.forEach { r -> FilterChip(selected = renderMode == r, onClick = { onRenderMode(r) }, label = { Text(r.label) }) }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Frame skip", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FrameSkip.entries.forEach { f -> FilterChip(selected = frameSkip == f, onClick = { onFrameSkip(f) }, label = { Text(f.label) }) }
+            }
+            Text("Note: dot-matrix/unicode are low-data render modes (audio-first placeholder in this build). Full server-side transform works best with gshell/companion relay.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("Audio-only mode is the most reliable data-saver now. Background play/PiP is best-effort (PiP on supported Android; audio may continue when screen is off depending on device).", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        } }
+
+        item { SectionCard("Favorites") {
+            if (favorites.isEmpty()) Text("No favorites saved.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            else favorites.take(10).forEach { v ->
+                Text("• ${v.title}", modifier = Modifier.fillMaxWidth().clickable { onPlayFavorite(v) }.padding(vertical = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        } }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun ActionPill(text: String, onClick: () -> Unit, enabled: Boolean = true) {
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+    ) { Text(text, fontSize = 12.sp) }
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title, fontWeight = FontWeight.SemiBold, color = Color(0xFFE6EDF7))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun DoctorTab(
+    diagnostics: String,
+    logText: String,
+    lastResolvedHost: String,
+    lastResolvedUrl: String,
+    probeResult: String,
+    onProbe: () -> Unit,
+    onCopy: () -> Unit,
+    onClear: () -> Unit,
+    onOpenVlc: () -> Unit,
+    onCopyUrl: () -> Unit,
+) {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("Doctor / Debug", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC))
+            Text("Use this when playback fails. Probe tests the exact resolved URL with the same client. Copy report and send it back.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onProbe) { Text("Probe URL") }
+                OutlinedButton(onClick = onCopy) { Text("Copy report") }
+                OutlinedButton(onClick = onClear) { Text("Clear") }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onOpenVlc) { Text("Open in VLC") }
+                OutlinedButton(onClick = onCopyUrl) { Text("Copy URL") }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Last resolved host", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text(lastResolvedHost.ifBlank { "(none)" }, color = Color(0xFF9BE7A8), fontSize = 12.sp)
+                    Text("Probe result", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text(probeResult.ifBlank { "(not probed)" }, color = Color(0xFFE5E7EB), fontSize = 12.sp)
+                    Text("Resolver diagnostics", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text(diagnostics.ifBlank { "(none)" }, color = Color(0xFFB8C7DD), fontSize = 11.sp)
+                }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Recent logs", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text(logText, color = Color(0xFFB8C7DD), fontSize = 10.sp)
+                }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E))) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Resolved URL (debug)", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text(if (lastResolvedUrl.isBlank()) "(none)" else lastResolvedUrl.take(500) + if (lastResolvedUrl.length > 500) "..." else "", color = Color(0xFF93A8C3), fontSize = 10.sp)
+                }
+            }
+        }
+        item { Spacer(Modifier.height(20.dp)) }
+    }
+}
+
+@Composable
+private fun AboutTab() {
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("About Tricklenet World TV 🌍💦📺", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC)) }
+        item { SectionCard("What this is") {
+            Text("An independent Tricklenet-series Android app for YouTube/Internet videos on slow networks (2G/unstable). It is separate from Tricklenet Planetary Radio.")
+            Text("Modes: Direct • gshell routing • Companion relay (compress & send only requested content).", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("Credits") {
+            Text("Android app by Gorky Abrol (pen name: Immortal Beggar).")
+            Text("Tricklenet/tnet inspiration: TrickleNet 4.0.0 workflow (nodes/gshell/relay concept).")
+            Text("Radio sibling inspired by TERA by Shinichi Okada (MIT) — same series spirit.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("Update / source") {
+            Text("Default update page / series repo:")
+            Text("https://github.com/ImmortalBeggar/tricklenet-planetary-radio/releases", color = Color(0xFF7DD3FC), fontSize = 12.sp)
+            Text("For TV-specific releases, publish under the same GitHub owner (separate repo or module) and update this link.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        } }
+        item { SectionCard("Safety / honesty") {
+            Text("This build uses public Piped/Invidious APIs for search/stream resolution when available. Availability depends on those instances/network. Direct/relay modes are provided for flexibility; use only on networks/services you own or have permission to use.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+    }
+}
+
+
+    private fun splitTtsChunks(text: String): List<String> {
+        val cleaned = text.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isBlank()) return emptyList()
+        // Smaller chunks so pause/back/forward feels responsive.
+        val sentences = cleaned.split(Regex("(?<=[.!?\\n])\\s+"))
+        val out = mutableListOf<String>()
+        var buf = StringBuilder()
+        val max = 700
+        for (s in sentences) {
+            val part = s.trim()
+            if (part.isBlank()) continue
+            if (buf.isEmpty()) buf.append(part)
+            else if (buf.length + 1 + part.length <= max) { buf.append(' '); buf.append(part) }
+            else { out.add(buf.toString()); buf = StringBuilder(part) }
+        }
+        if (buf.isNotEmpty()) out.add(buf.toString())
+        if (out.isEmpty()) {
+            // hard split
+            var i = 0
+            while (i < cleaned.length) { val end = minOf(cleaned.length, i + max); out.add(cleaned.substring(i, end)); i = end }
+        }
+        return out
+    }
+
+    private fun startTts(text: String) {
+        val chunks = splitTtsChunks(text)
+        if (chunks.isEmpty()) { Toast.makeText(this, "No text to read", Toast.LENGTH_SHORT).show(); return }
+        ttsChunks = chunks
+        ttsIndex = 0
+        ttsSpeaking = true
+        ttsPaused = false
+        try { tts?.language = Locale.getDefault() } catch (_: Exception) {}
+        ttsStatus.value = "🔊 Reading ${ttsIndex + 1}/${ttsChunks.size}"
+        ttsActive.value = true
+        updateTtsNotification()
+        speakNextChunk(flush = true)
+    }
+
+    private fun speakNextChunk(flush: Boolean = true) {
+        val engine = tts ?: return
+        if (ttsIndex < 0) ttsIndex = 0
+        if (ttsIndex >= ttsChunks.size) {
+            ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+            ttsStatus.value = "✅ TTS finished"
+            updateTtsNotification()
+            return
+        }
+        val id = "tv_tts_${ttsIndex}_${System.currentTimeMillis()}"
+        val params = Bundle()
+        val chunk = ttsChunks[ttsIndex]
+        ttsStatus.value = if (ttsPaused) "⏸ TTS paused ${ttsIndex + 1}/${ttsChunks.size}" else "🔊 Reading ${ttsIndex + 1}/${ttsChunks.size}"
+        ttsActive.value = true
+        updateTtsNotification()
+        val queueMode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val res = engine.speak(chunk, queueMode, params, id)
+        if (res == TextToSpeech.ERROR) {
+            ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+            ttsStatus.value = "TTS failed on this device"
+            updateTtsNotification()
+            Toast.makeText(this, "TTS failed on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                runOnUiThread {
+                    if (!ttsSpeaking || ttsPaused) return@runOnUiThread
+                    ttsIndex++
+                    if (ttsIndex < ttsChunks.size) speakNextChunk(flush = true) else {
+                        ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+                        ttsStatus.value = "✅ TTS finished"
+                        updateTtsNotification()
+                    }
+                }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; ttsStatus.value = "TTS error"; updateTtsNotification() } }
+            override fun onError(utteranceId: String?, errorCode: Int) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; ttsStatus.value = "TTS error ($errorCode)"; updateTtsNotification() } }
+        })
+    }
+
+    private fun pauseTts() {
+        if (!ttsSpeaking || ttsPaused) return
+        ttsPaused = true
+        ttsSpeaking = false
+        try { tts?.stop() } catch (_: Exception) {}
+        ttsStatus.value = "⏸ TTS paused ${minOf(ttsIndex + 1, maxOf(1, ttsChunks.size))}/${ttsChunks.size}"
+        updateTtsNotification()
+    }
+
+    private fun resumeTts() {
+        if (ttsChunks.isEmpty()) return
+        if (!ttsPaused && ttsSpeaking) return
+        ttsPaused = false
+        ttsSpeaking = true
+        if (ttsIndex >= ttsChunks.size) ttsIndex = maxOf(0, ttsChunks.size - 1)
+        ttsStatus.value = "🔊 Reading ${ttsIndex + 1}/${ttsChunks.size}"
+        updateTtsNotification()
+        speakNextChunk(flush = true)
+    }
+
+    private fun ttsBack15s() {
+        if (ttsChunks.isEmpty()) return
+        // chunk-based "back a little" (~one chunk ~= short paragraph). Move back 1 chunk.
+        ttsIndex = maxOf(0, ttsIndex - 1)
+        ttsStatus.value = "⏪ Back to ${ttsIndex + 1}/${ttsChunks.size}"
+        if (ttsPaused) { updateTtsNotification(); return }
+        val wasSpeaking = ttsSpeaking
+        ttsSpeaking = true
+        ttsPaused = false
+        if (wasSpeaking || ttsActive.value) speakNextChunk(flush = true) else updateTtsNotification()
+    }
+
+    private fun ttsForward15s() {
+        if (ttsChunks.isEmpty()) return
+        ttsIndex = minOf(ttsChunks.size - 1, ttsIndex + 1)
+        ttsStatus.value = "⏩ Forward to ${ttsIndex + 1}/${ttsChunks.size}"
+        if (ttsPaused) { updateTtsNotification(); return }
+        val wasSpeaking = ttsSpeaking
+        ttsSpeaking = true
+        ttsPaused = false
+        if (wasSpeaking || ttsActive.value) speakNextChunk(flush = true) else updateTtsNotification()
+    }
+
+    private fun stopTts() {
+        ttsSpeaking = false
+        ttsPaused = false
+        ttsActive.value = false
+        try { tts?.stop() } catch (_: Exception) {}
+        ttsStatus.value = "⏹ TTS stopped"
+        NotificationManagerCompat.from(this).cancel(TTS_NOTIF_ID)
+    }
+
+    private fun copyDebugReport() {
+        val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }.getOrDefault("")
+        val report = VideoRepository(this).exportDebugReport(ver)
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("Tricklenet TV debug report", report))
+        Toast.makeText(this, "Debug report copied. Paste it here.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun createNotifChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(TV_NOTIF_CHANNEL, "Playback", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Tricklenet World TV playback controls"
+                setShowBadge(false)
+            }
+            nm?.createNotificationChannel(ch)
+            val ttsCh = NotificationChannel(TTS_NOTIF_CHANNEL, "TTS Read Aloud", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Transcript read-aloud controls"
+                setShowBadge(false)
+            }
+            nm?.createNotificationChannel(ttsCh)
+        }
+    }
+
+    private fun updateTtsNotification() {
+        val openIntent = Intent(this, HomeActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP }
+        val openPi = PendingIntent.getActivity(this, 20, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        fun bcast(action: String, req: Int): PendingIntent = PendingIntent.getBroadcast(this, req, Intent(action).setPackage(packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val pauseResume = bcast(TTS_ACTION_PAUSE_RESUME, 21)
+        val stop = bcast(TTS_ACTION_STOP, 22)
+        val back = bcast(TTS_ACTION_BACK, 23)
+        val fwd = bcast(TTS_ACTION_FORWARD, 24)
+        val pauseLabel = if (ttsPaused) "Resume" else "Pause"
+        val pauseIcon = if (ttsPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        val body = if (ttsChunks.isEmpty()) "No transcript loaded" else "Chunk ${minOf(ttsIndex + 1, ttsChunks.size)}/${ttsChunks.size} • ${ttsStatus.value}"
+        val notif = NotificationCompat.Builder(this, TTS_NOTIF_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("🔊 Tricklenet TTS")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openPi)
+            .setOngoing(ttsSpeaking || ttsPaused)
+            .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_media_rew, "Back", back)
+            .addAction(pauseIcon, pauseLabel, pauseResume)
+            .addAction(android.R.drawable.ic_media_ff, "Forward", fwd)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop)
+            .build()
+        try { NotificationManagerCompat.from(this).notify(TTS_NOTIF_ID, notif) } catch (_: SecurityException) {}
+    }
+
+    private fun updatePlaybackNotification(isPlaying: Boolean) {
+        val openIntent = Intent(this, HomeActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPi = PendingIntent.getActivity(this, 10, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val playPauseIntent = Intent(TV_ACTION_PLAY_PAUSE).setPackage(packageName)
+        val stopIntent = Intent(TV_ACTION_STOP).setPackage(packageName)
+        val playPausePi = PendingIntent.getBroadcast(this, 11, playPauseIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stopPi = PendingIntent.getBroadcast(this, 12, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val actionIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val actionText = if (isPlaying) "Pause" else "Play"
+        val notif = NotificationCompat.Builder(this, TV_NOTIF_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(nowTitle.ifBlank { "Tricklenet World TV" })
+            .setContentText(nowDetail.ifBlank { if (isPlaying) "Playing" else "Paused" })
+            .setSubText(playerStatus.value.take(60))
+            .setContentIntent(openPi)
+            .setOngoing(isPlaying)
+            .addAction(actionIcon, actionText, playPausePi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+        try { NotificationManagerCompat.from(this).notify(TV_NOTIF_ID, notif) } catch (_: SecurityException) {}
+    }
+
+
+    override fun onDestroy() {
+        try { unregisterReceiver(notifActionReceiver) } catch (_: Exception) {}
+        try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+        try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
+        super.onDestroy()
+        player?.release()
+        player = null
+    }
+}
+
+private fun openInVlc(context: android.content.Context, url: String): Boolean {
+    val uri = android.net.Uri.parse(url)
+    for (pkg in listOf("org.videolan.vlc", "org.videolan.vlc.debug")) {
+        try {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setPackage(pkg)
+                setDataAndTypeAndNormalize(uri, "video/*")
+                putExtra("title", "Tricklenet World TV")
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return true
+        } catch (_: Exception) {}
+        try {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setPackage(pkg)
+                data = uri
+                putExtra("title", "Tricklenet World TV")
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return true
+        } catch (_: Exception) {}
+    }
+    return try {
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(android.content.Intent.createChooser(intent, "Open stream with").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: Exception) { false }
+}
