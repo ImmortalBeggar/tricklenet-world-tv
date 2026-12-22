@@ -29,6 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URLEncoder
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 
 
@@ -39,7 +40,8 @@ import java.util.concurrent.TimeUnit
  */
 class TricklenetOkHttpDataSource(
     private val client: OkHttpClient,
-    private val extraHeaders: Map<String, String> = emptyMap()
+    private val extraHeaders: Map<String, String> = emptyMap(),
+    private val refreshUrl: ((String) -> String?)? = null
 ) : DataSource {
     private var call: Call? = null
     private var response: Response? = null
@@ -51,168 +53,100 @@ class TricklenetOkHttpDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         close()
+        var currentUrl = dataSpec.uri.toString()
         uri = dataSpec.uri
         remaining = dataSpec.length
-        val target = dataSpec.uri.toString()
-        val rangeHdr = run {
-            val clen = Regex("(?<=[?&])clen=(\\d+)").find(target)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        var lastCode = -1
+        var lastHost = runCatching { dataSpec.uri.host }.getOrNull() ?: "?"
+        var refreshed = false
+        val initialUrl = currentUrl
+        while (true) {
+            val clen = Regex("(?<=[?&])clen=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
             val maxChunk = 128L * 1024L
-            val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                dataSpec.position + dataSpec.length - 1
-            } else {
-                val chunkEnd = dataSpec.position + maxChunk - 1L
-                if (clen != null && clen > 0) minOf(chunkEnd, clen - 1) else chunkEnd
+            val end = run {
+                val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                    dataSpec.position + dataSpec.length - 1
+                } else {
+                    dataSpec.position + maxChunk - 1L
+                }
+                val cappedEnd = minOf(requestedEnd, dataSpec.position + maxChunk - 1L)
+                if (clen != null && clen > 0) minOf(cappedEnd, clen - 1) else cappedEnd
             }
-            val cappedEnd = minOf(requestedEnd, dataSpec.position + maxChunk - 1L)
-            val end = if (clen != null && clen > 0) minOf(cappedEnd, clen - 1) else cappedEnd
-            "bytes=${dataSpec.position}-$end"
-        }
-        TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${runCatching { dataSpec.uri.host }.getOrNull() ?: "?"} range=$rangeHdr")
+            val rangeHdr = "bytes=${dataSpec.position}-$end"
+            TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${runCatching { Uri.parse(currentUrl).host }.getOrNull() ?: "?"} range=$rangeHdr")
 
-        fun guessTotalLen(url: String): Long? {
-            val m = Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            if (m != null && m > 0) return m
-            return null
-        }
-
-        fun buildReq(url: String): Request {
-            val rb = Request.Builder().url(url)
+            val rb = Request.Builder().url(currentUrl)
             rb.header("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip")
             rb.header("Accept-Encoding", "identity")
             extraHeaders.forEach { (k, v) -> rb.header(k, v) }
             dataSpec.httpRequestHeaders.forEach { (k, v) -> rb.header(k, v) }
+            rb.header("Range", rangeHdr)
 
-            // IMPORTANT: on some mobile googlevideo edges, small bounded ranges work
-            // (Doctor probe bytes=0-1023 -> 206) but larger/full ranges get 403.
-            // Use small chunks; ExoPlayer will reopen for the next position.
-            val maxChunk = 128L * 1024L // 128KB
-            val total = guessTotalLen(url)
-            val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                dataSpec.position + dataSpec.length - 1
-            } else {
-                val chunkEnd = dataSpec.position + maxChunk - 1L
-                if (total != null && total > 0) minOf(chunkEnd, total - 1) else chunkEnd
-            }
-            // Cap even explicit requests to avoid edge 403s on large ranges.
-            val cappedEnd = minOf(requestedEnd, dataSpec.position + maxChunk - 1L)
-            val end = if (total != null && total > 0) minOf(cappedEnd, total - 1) else cappedEnd
-            rb.header("Range", "bytes=${dataSpec.position}-$end")
-            return rb.build()
-        }
-
-        fun altGoogleVideoUrls(original: String): List<String> {
-            return try {
-                val uri = Uri.parse(original)
-                val host = uri.host ?: return emptyList()
-                if (!host.contains("googlevideo.com")) return emptyList()
-                val mn = uri.getQueryParameter("mn")?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() } ?: emptyList()
-                val fvip = uri.getQueryParameter("fvip")?.trim().orEmpty()
-                val rr = Regex("^rr\\d+---").find(host)?.value ?: "rr${if (fvip.isNotBlank()) fvip else "1"}---"
-                val candidates = mutableListOf<String>()
-                // Try other mn hosts first (same protocol/params).
-                for (name in mn) {
-                    val altHost = rr + name + ".googlevideo.com"
-                    if (!altHost.equals(host, ignoreCase = true)) {
-                        candidates += uri.buildUpon().authority(altHost).build().toString()
+            val newCall = client.newCall(rb.build())
+            call = newCall
+            var resp: Response? = null
+            try {
+                resp = newCall.execute()
+                val code = resp.code
+                val finalHost = resp.request.url.host
+                lastHost = finalHost
+                if (resp.isSuccessful) {
+                    val cr = resp.header("Content-Range")
+                    val bodyLen = resp.body?.contentLength() ?: -1L
+                    // Server ignored Range and sent the whole file from byte 0: skip to requested position.
+                    if (code == 200 && dataSpec.position > 0) {
+                        val body = resp.body ?: throw java.io.IOException("Empty stream body")
+                        skipFully(body.source(), dataSpec.position)
+                    }
+                    val body = resp.body ?: throw java.io.IOException("Empty stream body")
+                    response = resp
+                    source = body.source()
+                    uri = Uri.parse(resp.request.url.toString())
+                    val resultLen = when {
+                        bodyLen >= 0 && code == 206 -> bodyLen
+                        bodyLen >= 0 && code == 200 -> (bodyLen - dataSpec.position).coerceAtLeast(0)
+                        else -> (end - dataSpec.position + 1).coerceAtLeast(0)
+                    }
+                    remaining = resultLen
+                    TvLog.add("PLAYER", "opened http=$code host=$finalHost range=$cr bodyLen=$bodyLen remaining=$resultLen")
+                    return resultLen
+                }
+                lastCode = code
+                val errBody = runCatching { resp.body?.string()?.take(120) }.getOrNull().orEmpty().replace("\n", " ")
+                TvLog.add("PLAYER", "http=$code host=$finalHost range=$rangeHdr body=${errBody.take(100)}")
+                resp.close()
+                resp = null
+                response = null
+                if (code == 403 && !refreshed) {
+                    refreshed = true
+                    val refresh = refreshUrl
+                    val fresh = if (refresh != null) runCatching { refresh.invoke(currentUrl) }.getOrNull() else null
+                    if (!fresh.isNullOrBlank() && fresh != currentUrl && fresh != initialUrl) {
+                        TvLog.add("PLAYER", "403 -> re-resolved URL newHost=${runCatching { Uri.parse(fresh).host }.getOrNull()}")
+                        currentUrl = fresh
+                        continue
                     }
                 }
-                // Also try fvip variants on original mn host.
-                val baseName = mn.firstOrNull() ?: host.removePrefix(rr).removeSuffix(".googlevideo.com")
-                for (v in listOf("1","2","3","4","5")) {
-                    val altHost = "rr$v---$baseName.googlevideo.com"
-                    val u = uri.buildUpon().authority(altHost).build().toString()
-                    if (u != original && candidates.none { it == u }) candidates += u
-                }
-                candidates.distinct().take(4)
-            } catch (_: Exception) { emptyList() }
-        }
-
-        fun execOnce(url: String, label: String, followRedirect: Boolean): Response {
-            var r = client.newCall(buildReq(url)).execute()
-            var c = r.code
-            var h = runCatching { r.request.url.host }.getOrNull() ?: "?"
-            if (c in listOf(301, 302, 303, 307, 308)) {
-                val loc = r.header("Location")
-                val locHost = runCatching { Uri.parse(loc).host }.getOrNull() ?: "?"
-                TvLog.add("PLAYER", "$label redirect $c $h -> $locHost")
-                if (!followRedirect) {
-                    return r // caller decides
-                }
-                r.close()
-                if (!loc.isNullOrBlank()) {
-                    val next = if (loc.startsWith("http")) loc else runCatching { java.net.URI(url).resolve(loc).toString() }.getOrDefault(loc)
-                    r = client.newCall(buildReq(next)).execute()
-                    c = r.code
-                    h = runCatching { r.request.url.host }.getOrNull() ?: "?"
-                    TvLog.add("PLAYER", "$label after redirect http=$c host=$h")
-                }
-            } else {
-                TvLog.add("PLAYER", "$label http=$c host=$h type=${r.header("Content-Type","")}" )
+                break
+            } catch (e: Exception) {
+                try { resp?.close() } catch (_: Exception) {}
+                lastCode = if (lastCode > 0) lastCode else -1
+                TvLog.add("PLAYER", "open exception ${e.javaClass.simpleName}: ${e.message?.take(80)}")
+                break
             }
-            return r
-        }
-
-        val attempts = mutableListOf(target)
-        attempts += altGoogleVideoUrls(target)
-
-        var lastCode = -1
-        var lastHost = "?"
-        for ((idx, url) in attempts.withIndex()) {
-            val label = if (idx == 0) "primary" else "alt$idx"
-            val respTry = try { execOnce(url, label, followRedirect = idx != 0) } catch (e: Exception) {
-                TvLog.add("PLAYER", "$label exception ${e.javaClass.simpleName}:${e.message?.take(80)}")
-                continue
-            }
-            var c = respTry.code
-            var h = runCatching { respTry.request.url.host }.getOrNull() ?: "?"
-            val ctype = respTry.header("Content-Type", "") ?: ""
-            val clen = respTry.body?.contentLength() ?: -1L
-            TvLog.add("PLAYER", "$label result http=$c type=$ctype len=$clen host=$h")
-
-            // Primary got a redirect (often to a bad edge host). Don't follow it; try alternates.
-            if (idx == 0 && c in listOf(301, 302, 303, 307, 308)) {
-                val loc = respTry.header("Location", "") ?: ""
-                val locHost = runCatching { Uri.parse(loc).host }.getOrNull() ?: "?"
-                TvLog.add("PLAYER", "primary redirect skipped (would go to $locHost); trying alternates")
-                respTry.close()
-                lastCode = c
-                lastHost = h
-                continue
-            }
-
-            if (respTry.isSuccessful) {
-                response = respTry
-                source = respTry.body?.source() ?: throw java.io.IOException("Empty stream body")
-                uri = Uri.parse(url)
-                // For bounded requests without explicit dataSpec.length, report remaining bytes based on requested range.
-                val requestedEnd = run {
-                    val m = Regex("bytes=(\\d+)-(\\d+)").find("") // placeholder no-op
-                    null
-                }
-                val resultLen = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                    // even if caller asked big, we cap actual chunk
-                    if (clen > 0) minOf(clen, dataSpec.length) else minOf(dataSpec.length, 128L * 1024L)
-                } else {
-                    if (clen > 0) clen else {
-                        val total = guessTotalLen(url)
-                        val maxChunk = 128L * 1024L
-                        val reqEnd = if (total != null && total > 0) minOf(dataSpec.position + maxChunk - 1L, total - 1) else (dataSpec.position + maxChunk - 1L)
-                        (reqEnd - dataSpec.position + 1).coerceAtLeast(0)
-                    }
-                }
-                remaining = if (resultLen == C.LENGTH_UNSET.toLong()) C.LENGTH_UNSET.toLong() else resultLen
-                TvLog.add("PLAYER", "opened ok ($label) resultLen=$resultLen clen=$clen totalFromUrl=${guessTotalLen(url)}")
-                return resultLen
-            }
-            val body = runCatching { respTry.body?.string()?.take(160) }.getOrNull().orEmpty()
-            respTry.close()
-            TvLog.add("PLAYER", "$label error body=${body.replace("\n"," ").take(140)}")
-            lastCode = c
-            lastHost = h
-            // keep trying alternates only for redirect/403/404/5xx
-            if (c !in listOf(301,302,303,307,308,403,404,429,500,502,503)) break
         }
         throw java.io.IOException("HTTP $lastCode while opening stream (host=$lastHost)")
+    }
+
+    private fun skipFully(source: BufferedSource, count: Long) {
+        var left = count
+        val buf = okio.Buffer()
+        while (left > 0) {
+            val read = source.read(buf, minOf(left, 64L * 1024L))
+            if (read == -1L) break
+            buf.clear()
+            left -= read
+        }
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -244,9 +178,56 @@ class TricklenetOkHttpDataSource(
 
 class TricklenetOkHttpDataSourceFactory(
     private val client: OkHttpClient,
-    private val extraHeaders: Map<String, String> = emptyMap()
+    private val extraHeaders: Map<String, String> = emptyMap(),
+    private val refreshUrl: ((String) -> String?)? = null
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = TricklenetOkHttpDataSource(client, extraHeaders)
+    override fun createDataSource(): DataSource = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+}
+
+/**
+ * Picks the right DataSource per URI scheme:
+ *   tricklenet://companion/...  -> PeerVideoDataSource (Companion tiny stream over TCP)
+ *   everything else             -> TricklenetOkHttpDataSource (normal direct/http stream)
+ */
+class TricklenetPlaybackDataSourceFactory(
+    private val client: OkHttpClient,
+    private val extraHeaders: Map<String, String> = emptyMap(),
+    private val refreshUrl: ((String) -> String?)? = null
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = SwitchingDataSource(client, extraHeaders, refreshUrl)
+}
+
+private class SwitchingDataSource(
+    private val client: OkHttpClient,
+    private val extraHeaders: Map<String, String>,
+    refreshUrl: ((String) -> String?)? = null
+) : DataSource {
+    private var active: DataSource? = null
+    private val http = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    private val peer = PeerVideoDataSource()
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        http.addTransferListener(transferListener)
+        peer.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val u = dataSpec.uri
+        active = if (u.scheme == "tricklenet" && u.host == "companion") peer else http
+        return active!!.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+    override fun getUri(): Uri? = active?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = active?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+        active?.close()
+        active = null
+    }
 }
 
 
@@ -370,26 +351,108 @@ data class VideoItem(
     val views: String = "",
 )
 
+data class MediaVariant(val url: String, val height: Int, val bitrate: Int, val mime: String = "")
+
 data class StreamInfo(
     val videoUrl: String?,
     val audioUrl: String?,
     val title: String,
     val description: String = "",
     val captions: List<CaptionTrack> = emptyList(),
+    /** True when videoUrl already contains an audio track (progressive/muxed format). */
+    val videoMuxed: Boolean = true,
+    /** Adaptive video-only variants, so the player can pick a small resolution (144p/360p). */
+    val adaptiveVideo: List<MediaVariant> = emptyList(),
+    /** All audio-only variants (for choosing m4a over opus when needed). */
+    val adaptiveAudio: List<MediaVariant> = emptyList(),
+    val progressiveHeight: Int = 0,
+    val progressiveBitrate: Int = 0,
 )
+
+/**
+ * What the player should actually play.
+ *  - Single URL: progressive video (video+audio) or audio-only.
+ *  - Merged: adaptive video-only + audio-only played together via MergingMediaSource.
+ */
+data class PlayableSource(
+    val videoUrl: String?,
+    val audioUrl: String?,
+    val audioOnly: Boolean,
+    val merged: Boolean = false,
+    val label: String = "",
+) {
+    val primaryUrl: String? get() = if (audioOnly) (audioUrl ?: videoUrl) else (videoUrl ?: audioUrl)
+    val isMerged: Boolean get() = merged && videoUrl != null && audioUrl != null
+}
 
 data class CaptionTrack(val code: String, val label: String, val url: String)
 
 data class SearchEntry(val query: String, val mode: SearchMode, val at: Long = System.currentTimeMillis())
 
 class VideoRepository(private val context: Context) {
-    fun mediaDataSourceFactory(): DataSource.Factory = TricklenetOkHttpDataSourceFactory(
+    fun mediaDataSourceFactory(): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
         mediaClient,
         mapOf(
             "User-Agent" to "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip",
             "Referer" to "https://www.youtube.com/"
-        )
+        ),
+        refreshUrl = { oldUrl -> refreshSignedUrl(oldUrl) }
     )
+
+    // --- 403 recovery: remember what is currently playing so a stale/expired signed URL can be re-resolved ---
+    @Volatile private var currentVideoId: String? = null
+    @Volatile private var currentPlayable: PlayableSource? = null
+    @Volatile private var activeProfile: ContentProfile? = null
+    @Volatile private var lastRefreshAt: Long = 0L
+
+    fun rememberPlayback(videoId: String?, playable: PlayableSource?, profile: ContentProfile?) {
+        currentVideoId = videoId
+        currentPlayable = playable
+        activeProfile = profile
+    }
+
+    /** Called from the player error listener: re-resolves the current video and returns fresh URLs. */
+    fun retryFreshForCurrent(): PlayableSource? {
+        val id = currentVideoId ?: return null
+        val profile = activeProfile ?: runBlocking { currentProfile() } ?: normalProfile
+        return try {
+            val fresh = runBlocking { fetchStreamsDirect(id) } ?: return null
+            val p = resolvePlayable(fresh, profile)
+            currentPlayable = p
+            lastRefreshAt = System.currentTimeMillis()
+            p
+        } catch (e: Exception) {
+            TvLog.add("PLAYER", "retryFreshForCurrent failed: ${e.javaClass.simpleName} ${e.message?.take(60)}")
+            null
+        }
+    }
+
+    /** Called from the player thread on HTTP 403. Re-resolves the video and returns a fresh URL for the same role. */
+    private fun refreshSignedUrl(oldUrl: String): String? {
+        val id = currentVideoId ?: return null
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshAt < 8000L) return null
+        lastRefreshAt = now
+        return try {
+            val fresh = kotlinx.coroutines.runBlocking { fetchStreamsDirect(id) } ?: return null
+            val profile = activeProfile ?: normalProfile
+            val newPlayable = resolvePlayable(fresh, profile)
+            val old = currentPlayable
+            val newUrl = when {
+                old?.audioUrl != null && oldUrl == old.audioUrl -> newPlayable.audioUrl
+                old?.videoUrl != null && oldUrl == old.videoUrl -> newPlayable.videoUrl
+                else -> newPlayable.primaryUrl
+            } ?: newPlayable.primaryUrl
+            if (newUrl != null && newUrl != oldUrl) {
+                currentPlayable = newPlayable
+                TvLog.add("PLAYER", "refreshed signed URL (role=${if (oldUrl == old?.audioUrl) "audio" else "video"})")
+            }
+            newUrl
+        } catch (e: Exception) {
+            TvLog.add("PLAYER", "refresh failed: ${e.javaClass.simpleName} ${e.message?.take(60)}")
+            null
+        }
+    }
 
     // YouTube signs stream URLs with the requesting IP. Pin OkHttp to IPv4 so the
     // API call and the media fetch use the same address family and avoid 403s.
@@ -409,11 +472,11 @@ class VideoRepository(private val context: Context) {
         .followSslRedirects(true)
         .build()
 
-    // Media playback client: do NOT auto-follow redirects. googlevideo redirects can
-    // send us to a bad edge host (403). We log and choose alternates ourselves.
+    // Media playback client: same pinned IPv4 client (follows googlevideo redirects, which are
+    // normal and signed). 403s are recovered by the DataSource re-resolving a fresh URL.
     private val mediaClient = client.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     // YouTube's own player/search API - avoids unreliable public Piped/Invidious mirrors.
@@ -832,6 +895,8 @@ class VideoRepository(private val context: Context) {
                 // Progressive (video+audio) streams: prefer the smallest playable one for 2G.
                 var videoUrl: String? = null
                 var bestVideoScore = Int.MAX_VALUE
+                var progressiveHeight = 0
+                var progressiveBitrate = 0
                 val formats = sd.optJSONArray("formats") ?: JSONArray()
                 for (i in 0 until formats.length()) {
                     val f = formats.optJSONObject(i) ?: continue
@@ -842,38 +907,48 @@ class VideoRepository(private val context: Context) {
                     if (score < bestVideoScore || videoUrl == null) {
                         bestVideoScore = score
                         videoUrl = u
+                        progressiveHeight = h
+                        progressiveBitrate = br
                     }
                 }
                 val adaptive = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
 
-                // Audio streams: any codec, smallest bitrate wins; Opus preferred slightly.
-                var audioUrl: String? = null
-                var bestAudioScore = Int.MAX_VALUE
+                val videoVariants = mutableListOf<MediaVariant>()
+                val audioVariants = mutableListOf<MediaVariant>()
                 for (i in 0 until adaptive.length()) {
                     val f = adaptive.optJSONObject(i) ?: continue
                     val type = f.optString("mimeType", "")
-                    if (!type.startsWith("audio/")) continue
                     val u = f.optString("url").ifBlank { null } ?: continue
                     val br = f.optInt("bitrate", 500000)
-                    val bonus = if (type.contains("opus")) 0 else 20000
-                    val score = br + bonus
-                    if (score < bestAudioScore || audioUrl == null) {
-                        bestAudioScore = score
-                        audioUrl = u
+                    val h = f.optInt("height", 0)
+                    when {
+                        type.startsWith("video/") && h > 0 -> videoVariants += MediaVariant(u, h, br, type)
+                        type.startsWith("audio/") -> audioVariants += MediaVariant(u, 0, br, type)
                     }
                 }
-                if (videoUrl == null) {
+                if (videoVariants.isEmpty() && videoUrl == null) {
+                    // Fallback: any adaptive video URL (even without height metadata).
                     for (i in 0 until adaptive.length()) {
                         val f = adaptive.optJSONObject(i) ?: continue
                         if (!f.optString("mimeType", "").startsWith("video/")) continue
                         val u = f.optString("url").ifBlank { null } ?: continue
-                        videoUrl = u
-                        break
+                        videoVariants += MediaVariant(u, f.optInt("height", 9999).takeIf { it > 0 } ?: 9999, f.optInt("bitrate", 500000), f.optString("mimeType", ""))
                     }
                 }
-                if (videoUrl != null || audioUrl != null) {
-                    logResolve("YouTube direct OK (video=${videoUrl != null}, audio=${audioUrl != null})")
-                    return@withContext StreamInfo(videoUrl, audioUrl, title, desc, captions)
+                if (videoUrl != null || videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
+                    logResolve("YouTube direct OK (prog=${videoUrl != null} v=${videoVariants.size} a=${audioVariants.size})")
+                    return@withContext StreamInfo(
+                        videoUrl = videoUrl,
+                        audioUrl = audioVariants.minByOrNull { it.bitrate }?.url,
+                        title = title,
+                        description = desc,
+                        captions = captions,
+                        videoMuxed = videoUrl != null,
+                        adaptiveVideo = videoVariants,
+                        adaptiveAudio = audioVariants,
+                        progressiveHeight = progressiveHeight,
+                        progressiveBitrate = progressiveBitrate,
+                    )
                 }
                 logResolve("YouTube direct: no playable URLs")
             }
@@ -1016,10 +1091,66 @@ class VideoRepository(private val context: Context) {
         null
     }
 
-    fun pickVideoUrl(info: StreamInfo, pref: ContentProfile): String? {
-        if (pref.audioOnly || pref.resolution == ResolutionMode.AUDIO_ONLY) return info.audioUrl ?: info.videoUrl
-        return info.videoUrl ?: info.audioUrl
+    /**
+     * Chooses what to play for the given profile.
+     *  - Audio-only profile -> best audio stream (video URL as last resort).
+     *  - Video profile:
+     *      1. a progressive (muxed video+audio) format that fits the requested max height;
+     *      2. otherwise adaptive video-only + audio-only merged (so both tracks always play);
+     *      3. if no audio exists, the video alone.
+     * Normal mode (360p) prefers progressive 360p (itag 18) which is the most reliable muxed format.
+     */
+    fun resolvePlayable(info: StreamInfo, pref: ContentProfile): PlayableSource {
+        val wantsAudioOnly = pref.audioOnly || pref.resolution == ResolutionMode.AUDIO_ONLY
+        val audio = info.adaptiveAudio.minByOrNull { it.bitrate }?.url ?: info.audioUrl
+        val maxH = pref.resolution.maxHeight.takeIf { it > 0 } ?: 360
+
+        if (wantsAudioOnly) {
+            // Prefer a compact adaptive audio stream; fall back to any video URL if needed.
+            return PlayableSource(videoUrl = null, audioUrl = audio ?: info.videoUrl, audioOnly = true, label = "Audio")
+        }
+
+        // 1) Progressive/muxed video+audio that fits the requested height.
+        val prog = info.videoUrl
+        val progFits = prog != null && info.videoMuxed &&
+            (info.progressiveHeight <= 0 || info.progressiveHeight <= maxH || pref.preset == "Normal")
+        if (progFits && pref.preset == "Normal") {
+            // Normal mode: single muxed progressive stream (most reliable, audio+video together).
+            return PlayableSource(videoUrl = prog, audioUrl = null, audioOnly = false, merged = false,
+                label = "Video ${if (info.progressiveHeight > 0) "${info.progressiveHeight}p" else ""}".trim())
+        }
+
+        // 2) Adaptive video-only + audio-only merged: pick the smallest video that fits maxHeight.
+        val chosenVideo = info.adaptiveVideo
+            .filter { it.height <= maxH }
+            .minByOrNull { it.bitrate }
+            ?: info.adaptiveVideo.minByOrNull { it.bitrate }
+        if (chosenVideo != null) {
+            if (audio != null) {
+                return PlayableSource(videoUrl = chosenVideo.url, audioUrl = audio, audioOnly = false, merged = true,
+                    label = "Video ${chosenVideo.height}p + audio")
+            }
+            if (prog != null && info.videoMuxed) {
+                return PlayableSource(videoUrl = prog, audioUrl = null, audioOnly = false, merged = false,
+                    label = "Video ${if (info.progressiveHeight > 0) "${info.progressiveHeight}p" else ""}".trim())
+            }
+            return PlayableSource(videoUrl = chosenVideo.url, audioUrl = null, audioOnly = false, merged = false,
+                label = "Video-only ${chosenVideo.height}p")
+        }
+
+        // 3) Progressive muxed fallback (may be taller than requested, still has both tracks).
+        if (prog != null && info.videoMuxed) {
+            return PlayableSource(videoUrl = prog, audioUrl = null, audioOnly = false, merged = false,
+                label = "Video ${if (info.progressiveHeight > 0) "${info.progressiveHeight}p" else ""}".trim())
+        }
+
+        // 4) Whatever we have.
+        if (prog != null) return PlayableSource(videoUrl = prog, audioUrl = audio, audioOnly = false, merged = audio != null)
+        if (audio != null) return PlayableSource(videoUrl = null, audioUrl = audio, audioOnly = true, label = "Audio")
+        return PlayableSource(videoUrl = null, audioUrl = null, audioOnly = true)
     }
+
+    fun pickVideoUrl(info: StreamInfo, pref: ContentProfile): String? = resolvePlayable(info, pref).primaryUrl
 
 
     data class ProbeResult(

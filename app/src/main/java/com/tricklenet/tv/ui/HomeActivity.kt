@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -48,17 +50,28 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.ui.PlayerView
 import com.tricklenet.tv.data.*
+import com.tricklenet.tv.companion.*
+import com.tricklenet.tv.service.CompanionService
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), SETTINGS("Modes"), DOCTOR("Doctor"), ABOUT("About") }
+private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), ABOUT("About") }
 
 private const val TV_NOTIF_CHANNEL = "tv_playback"
 private const val TV_NOTIF_ID = 2201
@@ -74,8 +87,10 @@ private const val TTS_ACTION_FORWARD = "com.tricklenet.tv.action.TTS_FORWARD"
 
 class HomeActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
+    private var repoRef: VideoRepository? = null
     private val playerStatus = mutableStateOf("")
     private val isPlayingState = mutableStateOf(false)
+    private val isFullscreenState = mutableStateOf(false)
     private var playbackFailed = false
     private var nowTitle: String = "Tricklenet World TV"
     private var nowDetail: String = ""
@@ -113,6 +128,8 @@ class HomeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repo = VideoRepository(applicationContext)
+        repoRef = repo
+        val lib = LibraryRepository(applicationContext)
         val exo = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(repo.mediaDataSourceFactory()))
             .build()
@@ -132,8 +149,36 @@ class HomeActivity : ComponentActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 playbackFailed = true
                 val cause = error.cause?.message?.take(100).orEmpty()
-                playerStatus.value = "Playback error: ${error.errorCodeName} - ${error.message?.take(100).orEmpty()} $cause"
+                val msg = error.message?.take(100).orEmpty()
+                playerStatus.value = "Playback error: ${error.errorCodeName} - $msg $cause"
+                TvLog.add("PLAYER", "onPlayerError ${error.errorCodeName} msg=$msg cause=$cause")
                 updatePlaybackNotification(exo.isPlaying)
+                // Auto-recover once from a stale/expired signed URL (HTTP 403) by re-resolving.
+                val r = repoRef
+                val text = "$msg $cause"
+                if (r != null && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && text.contains("403")) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        try {
+                            val fresh = r.retryFreshForCurrent()
+                            if (fresh != null) {
+                                TvLog.add("PLAYER", "auto-retry after 403: newHost=${runCatching { Uri.parse(fresh.primaryUrl ?: "").host }.getOrNull()}")
+                                playbackFailed = false
+                                playerStatus.value = "Stream link expired (403) - refreshed, resuming…"
+                                val src: MediaSource = if (!fresh.audioOnly && fresh.isMerged && fresh.videoUrl != null && fresh.audioUrl != null) {
+                                    MergingMediaSource(
+                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.videoUrl))),
+                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.audioUrl)))
+                                    )
+                                } else {
+                                    ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.primaryUrl ?: return@postDelayed)))
+                                }
+                                exo.setMediaSource(src)
+                                exo.prepare()
+                                exo.playWhenReady = true
+                            }
+                        } catch (_: Exception) {}
+                    }, 400)
+                }
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (!playbackFailed) playerStatus.value = when (state) {
@@ -170,6 +215,8 @@ class HomeActivity : ComponentActivity() {
             val favorites by repo.favorites.collectAsState(initial = emptyList())
             val recents by repo.recents.collectAsState(initial = emptyList())
             val history by repo.searchHistory.collectAsState(initial = emptyList())
+            val libraryItems by lib.items.collectAsState(initial = emptyList())
+            val watchedItems by lib.watched.collectAsState(initial = emptyList())
 
             var query by remember { mutableStateOf("") }
             var searchMode by remember { mutableStateOf(SearchMode.NAME) }
@@ -192,6 +239,31 @@ class HomeActivity : ComponentActivity() {
 
             fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
 
+            fun buildSource(url: String): MediaSource =
+                ProgressiveMediaSource.Factory(repo.mediaDataSourceFactory())
+                    .createMediaSource(MediaItem.fromUri(Uri.parse(url)))
+
+            /**
+             * Plays a resolved PlayableSource. When the resolver only has separate video-only and
+             * audio-only streams, both are attached with a MergingMediaSource so audio+video play
+             * together (previously audio-only alone was played -> "Video" with no sound).
+             */
+            fun playResolved(videoId: String?, playable: PlayableSource, profile: ContentProfile) {
+                val vUrl = playable.videoUrl
+                val aUrl = playable.audioUrl
+                val source: MediaSource = when {
+                    !playable.audioOnly && playable.isMerged && vUrl != null && aUrl != null ->
+                        MergingMediaSource(buildSource(vUrl), buildSource(aUrl))
+                    playable.primaryUrl != null -> buildSource(playable.primaryUrl!!)
+                    else -> throw IllegalStateException("No playable stream URL")
+                }
+                repo.rememberPlayback(videoId, playable, profile)
+                exo.setMediaSource(source)
+                exo.prepare()
+                exo.playWhenReady = true
+                exo.playbackParameters = androidx.media3.common.PlaybackParameters(profile.speed)
+            }
+
             fun playItem(item: VideoItem) {
                 scope.launch {
                     loading = true
@@ -203,6 +275,38 @@ class HomeActivity : ComponentActivity() {
                     tab = Tab.HOME
                     try {
                         val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                        // Companion mode: never resolve/fetch normal-quality streams on this phone.
+                        // The friend's server fetches the lowest source and sends a tiny MPEG-TS stream.
+                        if (mode == PlaybackMode.COMPANION) {
+                            val cHost = CompanionWire.inviteHost(companionUrl)
+                            val cPort = CompanionWire.invitePort(companionUrl)
+                            val cSecret = CompanionWire.inviteSecret(companionUrl)
+                            val cTier = CompanionWire.inviteTier(companionUrl)
+                            if (cHost.isBlank() || cSecret.isBlank()) {
+                                status = "Companion needs an address + code. Open the Companion tab."
+                                toast(status); loading = false; showPlayer = false; return@launch
+                            }
+                            val uri = CompanionWire.streamUri(cHost, cPort, cSecret, cTier, id)
+                            lastResolvedUrl = uri
+                            lastResolvedHost = "companion:$cHost:$cPort"
+                            streamTitle = item.title.ifBlank { "Video $id" }
+                            streamDesc = ""
+                            captionTracks = emptyList(); selectedCaption = null
+                            isFavorite = repo.isFavorite(item.id)
+                            infoText = null
+                            transcriptText = ""
+                            nowTitle = streamTitle
+                            nowDetail = "Companion ${CompanionTiers.byId(cTier).label} • ${CompanionTiers.byId(cTier).width}×${CompanionTiers.byId(cTier).height}"
+                            exo.setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
+                            exo.prepare()
+                            exo.playWhenReady = true
+                            repo.addRecent(item.copy(title = streamTitle))
+                            lib.addWatched(item.copy(title = streamTitle))
+                            status = "Connecting to Companion ${cHost}:${cPort} (${CompanionTiers.byId(cTier).label})..."
+                            updatePlaybackNotification(true)
+                            loading = false
+                            return@launch
+                        }
                         val directUrl = if (item.url.startsWith("http") && !item.url.contains("youtube.com/watch")) item.url else null
                         val info = if (directUrl != null) {
                             StreamInfo(directUrl, directUrl, item.title)
@@ -216,35 +320,36 @@ class HomeActivity : ComponentActivity() {
                             return@launch
                         }
                         val profile = repo.currentProfile()
-                        val picked = repo.pickVideoUrl(info, profile)
+                        val playable = repo.resolvePlayable(info, profile)
+                        val picked = playable.primaryUrl
                         if (picked == null) {
                             status = "No playable stream found for this video."
                             toast(status)
                             loading = false
                             return@launch
                         }
-                        val finalUrl = repo.applyRelay(picked, profile, relayUrl, companionUrl)
+                        val finalPlayable = playable.copy(
+                            videoUrl = playable.videoUrl?.let { repo.applyRelay(it, profile, relayUrl, companionUrl) },
+                            audioUrl = playable.audioUrl?.let { repo.applyRelay(it, profile, relayUrl, companionUrl) },
+                        )
+                        val finalUrl = finalPlayable.primaryUrl ?: picked
                         lastResolvedUrl = finalUrl
                         lastResolvedHost = runCatching { Uri.parse(finalUrl).host ?: "" }.getOrDefault("")
-                        TvLog.add("PLAY", "picked host=${runCatching { Uri.parse(picked).host }.getOrNull()} finalHost=$lastResolvedHost len=${finalUrl.length}")
-                        TvLog.add("PLAY", "urlHasN=${finalUrl.contains("&n=") || finalUrl.contains("?n=")} urlHasSig=${finalUrl.contains("sig=") || finalUrl.contains("lsig=")} ip=${runCatching { Uri.parse(finalUrl).getQueryParameter("ip")?.take(18) }.getOrNull()}")
+                        TvLog.add("PLAY", "resolve playable label=${finalPlayable.label} merged=${finalPlayable.isMerged} audioOnly=${finalPlayable.audioOnly} audio=${finalPlayable.audioUrl != null}")
                         streamTitle = info.title.ifBlank { item.title }
                         streamDesc = info.description.take(1200)
                         captionTracks = info.captions
                         selectedCaption = null
                         isFavorite = repo.isFavorite(item.id)
-                        infoText = VideoRepository.VideoInfoText(info.title, info.description, info.captions, hasVideo = info.videoUrl != null, hasAudio = info.audioUrl != null)
+                        infoText = VideoRepository.VideoInfoText(info.title, info.description, info.captions,
+                            hasVideo = info.videoUrl != null || info.adaptiveVideo.isNotEmpty(),
+                            hasAudio = info.audioUrl != null || info.adaptiveAudio.isNotEmpty())
                         transcriptText = ""
                         nowTitle = streamTitle
-                        nowDetail = if (profile.audioOnly || profile.resolution == ResolutionMode.AUDIO_ONLY) "Audio only • Tricklenet TV" else "Video • Tricklenet TV"
-
-                        val media = MediaItem.fromUri(Uri.parse(finalUrl))
-                        exo.setMediaItem(media)
-                        exo.prepare()
-                        exo.playWhenReady = true
-                        exo.playbackParameters = androidx.media3.common.PlaybackParameters(profile.speed)
+                        nowDetail = if (finalPlayable.audioOnly) "Audio only • ${info.title.take(40)}" else "Video • ${finalPlayable.label}"
+                        playResolved(repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id, finalPlayable, profile)
                         repo.addRecent(item.copy(title = streamTitle))
-                        status = "Playing: $streamTitle (${if (profile.audioOnly || profile.resolution == ResolutionMode.AUDIO_ONLY) "audio" else "video"})"
+                        status = "Playing: $streamTitle (${if (finalPlayable.audioOnly) "audio" else finalPlayable.label.ifBlank { "video" }})"
                         updatePlaybackNotification(true)
                     } catch (e: Exception) {
                         val msg = e.message ?: "unknown error"
@@ -258,15 +363,17 @@ class HomeActivity : ComponentActivity() {
                                 val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
                                 val profile2 = repo.currentProfile()
                                 val info2 = repo.fetchStreams(vid)
-                                val picked2 = info2?.let { repo.pickVideoUrl(it, profile2) }
-                                if (picked2 != null) {
-                                    val final2 = repo.applyRelay(picked2, profile2, relayUrl, companionUrl)
+                                val playable2 = info2?.let { repo.resolvePlayable(it, profile2) }
+                                if (playable2?.primaryUrl != null) {
+                                    val finalPlayable2 = playable2.copy(
+                                        videoUrl = playable2.videoUrl?.let { repo.applyRelay(it, profile2, relayUrl, companionUrl) },
+                                        audioUrl = playable2.audioUrl?.let { repo.applyRelay(it, profile2, relayUrl, companionUrl) },
+                                    )
+                                    val final2 = finalPlayable2.primaryUrl ?: error("empty")
                                     lastResolvedUrl = final2
                                     lastResolvedHost = runCatching { Uri.parse(final2).host ?: "" }.getOrDefault("")
-                                    TvLog.add("PLAY", "retry finalHost=$lastResolvedHost len=${final2.length}")
-                                    exo.setMediaItem(MediaItem.fromUri(Uri.parse(final2)))
-                                    exo.prepare()
-                                    exo.playWhenReady = true
+                                    TvLog.add("PLAY", "retry finalHost=$lastResolvedHost merged=${finalPlayable2.isMerged} len=${final2.length}")
+                                    playResolved(vid, finalPlayable2, profile2)
                                     status = "Retrying playback after 403..."
                                 } else {
                                     status = "Play failed after 403 retry: no stream. ${repo.resolveDiagnostics()}"
@@ -284,6 +391,38 @@ class HomeActivity : ComponentActivity() {
                     } finally {
                         loading = false
                     }
+                }
+            }
+
+            fun playCompanion(videoId: String, tier: CompanionTier, streamUri: String) {
+                scope.launch {
+                    loading = true
+                    playbackFailed = false
+                    playerStatus.value = ""
+                    status = "Connecting to Companion (${tier.label})..."
+                    showPlayer = true
+                    tab = Tab.HOME
+                    nowPlaying = VideoItem(videoId, "Companion stream $videoId", "Companion", "", null, "/watch?v=$videoId")
+                    streamTitle = "Companion stream $videoId"
+                    streamDesc = ""
+                    transcriptText = ""
+                    infoText = null
+                    captionTracks = emptyList(); selectedCaption = null
+                    lastResolvedUrl = streamUri
+                    lastResolvedHost = "companion"
+                    nowTitle = "Companion $videoId"
+                    nowDetail = "Companion ${tier.label} • ${tier.width}×${tier.height}"
+                    try {
+                        exo.setMediaItem(MediaItem.fromUri(Uri.parse(streamUri)))
+                        exo.prepare()
+                        exo.playWhenReady = true
+                        status = "Streaming via Companion ${tier.label} (${tier.width}×${tier.height} @ ${tier.fps} fps)"
+                        updatePlaybackNotification(true)
+                        lib.addWatched(VideoItem(videoId, "Companion $videoId", "Companion", "", null, "/watch?v=$videoId"))
+                    } catch (e: Exception) {
+                        status = "Companion play failed: ${e.message?.take(120)}"
+                        toast(status)
+                    } finally { loading = false }
                 }
             }
 
@@ -343,16 +482,20 @@ class HomeActivity : ComponentActivity() {
                                     Text("2G-friendly YouTube/Video • series: Tricklenet", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                                 }
                             },
+                            actions = {
+                                IconButton(onClick = { tab = Tab.DOCTOR }) { Text("🩺", fontSize = 18.sp) }
+                                IconButton(onClick = { tab = Tab.ABOUT }) { Text("ℹ️", fontSize = 18.sp) }
+                            },
                             colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF121B2E))
                         )
                     },
                     bottomBar = {
                         NavigationBar(containerColor = Color(0xFF121B2E)) {
-                            NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("Home") })
-                            NavigationBarItem(selected = tab == Tab.SEARCH, onClick = { tab = Tab.SEARCH }, icon = { Icon(Icons.Default.Search, null) }, label = { Text("Search") })
-                            NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Modes") })
-                            NavigationBarItem(selected = tab == Tab.DOCTOR, onClick = { tab = Tab.DOCTOR }, icon = { Icon(Icons.Default.Search, null) }, label = { Text("Doctor") })
-                            NavigationBarItem(selected = tab == Tab.ABOUT, onClick = { tab = Tab.ABOUT }, icon = { Icon(Icons.Default.Tv, null) }, label = { Text("About") })
+                            NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Text("🏠", fontSize = 18.sp) }, label = { Text("Home", fontSize = 11.sp) })
+                            NavigationBarItem(selected = tab == Tab.SEARCH, onClick = { tab = Tab.SEARCH }, icon = { Text("🔎", fontSize = 18.sp) }, label = { Text("Search", fontSize = 11.sp) })
+                            NavigationBarItem(selected = tab == Tab.LIBRARY, onClick = { tab = Tab.LIBRARY }, icon = { Text("📚", fontSize = 18.sp) }, label = { Text("Library", fontSize = 11.sp) })
+                            NavigationBarItem(selected = tab == Tab.COMPANION, onClick = { tab = Tab.COMPANION }, icon = { Text("📡", fontSize = 18.sp) }, label = { Text("Companion", fontSize = 11.sp) })
+                            NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Text("⚙️", fontSize = 18.sp) }, label = { Text("Modes", fontSize = 11.sp) })
                         }
                     }
                 ) { padding ->
@@ -386,7 +529,9 @@ class HomeActivity : ComponentActivity() {
                                 transcriptLoading = transcriptLoading,
                                 captionTracks = captionTracks,
                                 selectedCaption = selectedCaption,
-                                audioOnly = audioOnly || resolution == ResolutionMode.AUDIO_ONLY || renderMode == RenderMode.UNICODE || renderMode == RenderMode.DOTMATRIX,
+                                audioOnly = audioOnly || resolution == ResolutionMode.AUDIO_ONLY,
+                                fullscreen = isFullscreenState.value,
+                                onFullscreen = { setFullscreen(it) },
                                 renderMode = renderMode,
                                 isFavorite = isFavorite,
                                 onToggleFavorite = {
@@ -464,6 +609,43 @@ class HomeActivity : ComponentActivity() {
                                 onClearHistory = { scope.launch { repo.clearHistory(); toast("History cleared") } },
                                 onPlay = { playItem(it) }
                             )
+                            Tab.LIBRARY -> LibraryTab(
+                                items = libraryItems,
+                                watched = watchedItems,
+                                onPlayFile = { file ->
+                                    scope.launch {
+                                        val uriStr = Uri.fromFile(java.io.File(file)).toString()
+                                        lastResolvedUrl = uriStr
+                                        lastResolvedHost = "local"
+                                        streamTitle = java.io.File(file).name
+                                        nowTitle = streamTitle
+                                        nowDetail = "Offline download • Tricklenet TV"
+                                        playbackFailed = false
+                                        exo.setMediaItem(MediaItem.fromUri(uriStr))
+                                        exo.prepare()
+                                        exo.playWhenReady = true
+                                        showPlayer = true
+                                        tab = Tab.HOME
+                                        playerStatus.value = "Playing offline file"
+                                    }
+                                },
+                                onPlayWatched = { v ->
+                                    val id = repo.extractVideoId(v.url) ?: repo.extractVideoId(v.id) ?: v.id
+                                    playItem(v)
+                                },
+                                onDeleteDownload = { item -> scope.launch { lib.removeDownload(item.id); toast("Deleted ${item.title.take(30)}") } },
+                                onDeleteWatched = { v -> scope.launch { lib.removeWatched(v.id); toast("Removed from Library") } },
+                                onClearWatched = { scope.launch { lib.clearWatched(); toast("Watched list cleared") } },
+                                onOpenFolder = {
+                                    toast("Downloads folder: ${lib.downloadsDir().absolutePath}")
+                                },
+                            )
+                            Tab.COMPANION -> CompanionTab(
+                                companionUrl = companionUrl,
+                                onCompanionUrl = { scope.launch { repo.setCompanionUrl(it); scope.launch { repo.setPlaybackMode(PlaybackMode.COMPANION) } } },
+                                onWatchViaCompanion = { vid, tier, streamUri -> playCompanion(vid, tier, streamUri) },
+                                onToast = { toast(it) },
+                            )
                             Tab.SETTINGS -> SettingsTab(
                                 mode, preset, captions, audioOnly, resolution, renderMode, frameSkip, speed, audioCodec, relayUrl, companionUrl,
                                 onApplyPreset = { scope.launch { repo.applyPreset(it); status = "Preset applied: $it" } },
@@ -533,15 +715,66 @@ class HomeActivity : ComponentActivity() {
         }
     }
 
+    private fun applySystemBars(fullscreen: Boolean) {
+        val w = window
+        val controller = WindowCompat.getInsetsController(w, w.decorView)
+        if (fullscreen) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun setFullscreen(fullscreen: Boolean) {
+        if (isFullscreenState.value == fullscreen) return
+        isFullscreenState.value = fullscreen
+        applySystemBars(fullscreen)
+        if (fullscreen) {
+            // Landscape makes a 16:9 video fill the phone screen.
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    private fun setFullscreenNoLock(fullscreen: Boolean) {
+        if (isFullscreenState.value == fullscreen) return
+        isFullscreenState.value = fullscreen
+        applySystemBars(fullscreen)
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private fun enterPipIfPossible(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return false
+        if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        val p = player ?: return false
+        if (p.videoFormat == null) return false
+        return try {
+            enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
+        } catch (_: Exception) { false }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val p = player ?: return
-        if (p.isPlaying && p.videoFormat != null) {
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
-                }
-            } catch (_: Exception) {}
+        if (p.isPlaying && p.videoFormat != null) enterPipIfPossible()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotating the phone while fullscreen: keep the fullscreen state but let the screen stay landscape.
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            isFullscreenState.value = false
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            playerStatus.value = "Picture-in-Picture"
+        } else {
+            applySystemBars(false)
+            playerStatus.value = "Back in app"
         }
     }
 
@@ -566,6 +799,8 @@ private fun HomeTab(
     captionTracks: List<CaptionTrack>,
     selectedCaption: String?,
     audioOnly: Boolean,
+    fullscreen: Boolean,
+    onFullscreen: (Boolean) -> Unit,
     renderMode: RenderMode,
     isFavorite: Boolean,
     onToggleFavorite: () -> Unit,
@@ -585,6 +820,28 @@ private fun HomeTab(
     onPlay: (VideoItem) -> Unit,
 ) {
     val context = LocalContext.current
+    BackHandler(enabled = fullscreen) { onFullscreen(false) }
+    if (fullscreen) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            AndroidView(
+                factory = { c ->
+                    PlayerView(c).apply {
+                        this.player = exo
+                        useController = true
+                        keepScreenOn = true
+                        setFullscreenButtonClickListener { onFullscreen(false) }
+                    }
+                },
+                update = { it.player = exo },
+                modifier = Modifier.fillMaxSize()
+            )
+            FilledTonalIconButton(
+                onClick = { onFullscreen(false) },
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(44.dp)
+            ) { Text("⤢", fontSize = 20.sp, color = Color.White) }
+        }
+        return
+    }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Text("Now Playing", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC))
@@ -593,16 +850,24 @@ private fun HomeTab(
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (showPlayer && !audioOnly) {
-                        AndroidView(
-                            factory = { c ->
-                                PlayerView(c).apply {
-                                    this.player = exo
-                                    useController = true
-                                }
-                            },
-                            update = { it.player = exo },
-                            modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black)
-                        )
+                        Box(modifier = Modifier.fillMaxWidth().height(220.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
+                            AndroidView(
+                                factory = { c ->
+                                    PlayerView(c).apply {
+                                        this.player = exo
+                                        useController = true
+                                        keepScreenOn = true
+                                        setFullscreenButtonClickListener { onFullscreen(true) }
+                                    }
+                                },
+                                update = { it.player = exo },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            FilledTonalIconButton(
+                                onClick = { onFullscreen(true) },
+                                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(38.dp)
+                            ) { Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen", tint = Color.White) }
+                        }
                     } else {
                         Box(
                             modifier = Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF0A0F1A)),
@@ -634,21 +899,33 @@ private fun HomeTab(
                         AssistChip(onClick = {}, label = { Text(if (playerPlaying) "● Playing" else "● Paused/Ready") })
                         AssistChip(onClick = {}, label = { Text(if (audioOnly) "Audio-only" else "Video") })
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(
                             onClick = { if (exo.isPlaying) exo.pause() else exo.play() },
                             enabled = showPlayer,
+                            modifier = Modifier.weight(1.1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = if (playerPlaying) Color(0xFF1D4ED8) else Color(0xFF2563EB))
                         ) {
-                            Icon(if (playerPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null)
+                            Icon(if (playerPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(if (playerPlaying) "Pause" else "Play")
+                            Text(if (playerPlaying) "Pause" else "Play", maxLines = 1)
                         }
-                        OutlinedButton(onClick = onToggleFavorite, enabled = nowPlaying != null) {
-                            Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, null)
-                            Spacer(Modifier.width(4.dp)); Text(if (isFavorite) "Saved" else "Save")
+                        OutlinedButton(
+                            onClick = onToggleFavorite,
+                            enabled = nowPlaying != null,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp)); Text(if (isFavorite) "Saved" else "Save", maxLines = 1)
                         }
-                        OutlinedButton(onClick = onOpenExternal, enabled = nowPlaying != null) { Text("YouTube") }
+                        OutlinedButton(
+                            onClick = onOpenExternal,
+                            enabled = nowPlaying != null,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) { Text("▶️ YT", maxLines = 1) }
                     }
                     Text("📝 Text-first (best for 10–20 kbps)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color(0xFF9BE7A8))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
@@ -749,6 +1026,88 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun LibraryTab(
+    items: List<LibraryItem>,
+    watched: List<VideoItem>,
+    onPlayFile: (String) -> Unit,
+    onPlayWatched: (VideoItem) -> Unit,
+    onDeleteDownload: (LibraryItem) -> Unit,
+    onDeleteWatched: (VideoItem) -> Unit,
+    onClearWatched: () -> Unit,
+    onOpenFolder: () -> Unit,
+) {
+    var section by remember { mutableStateOf("downloads") }
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("📚 Library", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC))
+            Text("Re-watch without re-downloading. Downloads are tiny Companion streams saved on this phone.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = section == "downloads", onClick = { section = "downloads" }, label = { Text("⬇️ Downloads (${items.size})") })
+                FilterChip(selected = section == "watched", onClick = { section = "watched" }, label = { Text("👀 Watching (${watched.size})") })
+            }
+        }
+        if (section == "downloads") {
+            item {
+                val total = items.sumOf { it.sizeBytes }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Saved: ${items.size} files • ${formatBytes(total)}", fontSize = 12.sp, color = Color(0xFF9BE7A8), modifier = Modifier.weight(1f))
+                    TextButton(onClick = onOpenFolder) { Text("📂 Folder") }
+                }
+            }
+            if (items.isEmpty()) {
+                item { Text("No downloads yet. Open the Companion tab → Watch via Companion. (Saving the stream is available from the notification / Companion page.)", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+            } else {
+                items(items, key = { it.id }) { d ->
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(d.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("${d.tier.ifBlank { "stream" }} • ${formatBytes(d.sizeBytes)} • ${java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale.US).format(java.util.Date(d.createdAt))}", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { onPlayFile(d.file) }) { Text("▶️ Play offline") }
+                                OutlinedButton(onClick = { onDeleteDownload(d) }) { Text("🗑 Delete") }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            item {
+                if (watched.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Watching history (re-watch from source or Companion)", fontSize = 12.sp, color = Color(0xFF9FB0C9), modifier = Modifier.weight(1f))
+                        TextButton(onClick = onClearWatched) { Text("Clear") }
+                    }
+                }
+            }
+            if (watched.isEmpty()) {
+                item { Text("Nothing watched yet. Videos you play are remembered here.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+            } else {
+                items(watched, key = { it.id + it.url }) { v ->
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
+                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f).clickable { onPlayWatched(v) }) {
+                                Text(v.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(listOf(v.uploader, v.duration).filter { it.isNotBlank() }.joinToString(" • "), fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                            }
+                            TextButton(onClick = { onDeleteWatched(v) }) { Text("✕") }
+                        }
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+private fun formatBytes(b: Long): String = when {
+    b >= 1_000_000 -> "%.1f MB".format(b / 1_000_000.0)
+    b >= 1_000 -> "%.1f KB".format(b / 1_000.0)
+    else -> "$b B"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -948,7 +1307,7 @@ private fun SettingsTab(
 }
 
 @Composable
-private fun ActionPill(text: String, onClick: () -> Unit, enabled: Boolean = true) {
+internal fun ActionPill(text: String, onClick: () -> Unit, enabled: Boolean = true) {
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
@@ -957,7 +1316,7 @@ private fun ActionPill(text: String, onClick: () -> Unit, enabled: Boolean = tru
 }
 
 @Composable
-private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(title, fontWeight = FontWeight.SemiBold, color = Color(0xFFE6EDF7))
@@ -1269,9 +1628,9 @@ private fun AboutTab() {
         try { unregisterReceiver(notifActionReceiver) } catch (_: Exception) {}
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
-        super.onDestroy()
-        player?.release()
+        try { player?.release() } catch (_: Exception) {}
         player = null
+        super.onDestroy()
     }
 }
 
