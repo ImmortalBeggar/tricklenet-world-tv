@@ -2,7 +2,7 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.26 debug features
+## Current v1.0.27 debug features
 - Direct Piped/Invidious search + playback (normal mode)
 - **Merged adaptive playback**: normal mode merges the best *video-only* + *audio-only* adaptive streams (so video no longer becomes “audio only” on real links)
 - 2G / Tricklenet presets (audio-only, captions, frame skipping, low resolution, speed)
@@ -17,6 +17,9 @@
 - 📚 Library tab: offline **Downloads** (saved files) + **Watching** history (re-watch without re-downloading)
 - 🩺 Doctor tab: last resolved URL, player state/buffer, stream probe, log export, Open in VLC, copy/open resolved URL
 - Update check opens the releases page only (no silent self-update)
+
+### Fixed in 1.0.27
+- **Offline Library playback fixed**: `file://` / `content://` downloads are routed to Media3's `DefaultDataSource` instead of the OkHttp stream data source, which threw `Expected URL scheme 'http' or 'https' but was 'file'`. Merged video+audio offline downloads play back together as well.
 
 ### Fixed in 1.0.26
 - **Root-cause 403 fix**: primary stream resolution switched from PO-token-gated ANDROID `20.10.38` (whose URLs return 403 past ~256 KB or on mid-file ranges) to logged-out `IOS_PRODUCER` `0.147.945` (client 92, H.264/mp4a, ~9 KB response), whose signed URLs accept arbitrary bounded and mid-file Range requests.
@@ -38,7 +41,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.26.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.27.apk`
 
 ## Build
 ```bash

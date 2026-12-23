@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import okhttp3.Call
 import okhttp3.Dns
@@ -260,23 +261,27 @@ class TricklenetOkHttpDataSourceFactory(
 /**
  * Picks the right DataSource per URI scheme:
  *   tricklenet://companion/...  -> PeerVideoDataSource (Companion tiny stream over TCP)
+ *   file:// or content://       -> DefaultDataSource (offline Library downloads; OkHttp rejects file URIs)
  *   everything else             -> TricklenetOkHttpDataSource (normal direct/http stream)
  */
 class TricklenetPlaybackDataSourceFactory(
+    private val context: Context,
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
     private val refreshUrl: ((String) -> String?)? = null
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = SwitchingDataSource(client, extraHeaders, refreshUrl)
+    override fun createDataSource(): DataSource = SwitchingDataSource(context, client, extraHeaders, refreshUrl)
 }
 
 private class SwitchingDataSource(
-    private val client: OkHttpClient,
-    private val extraHeaders: Map<String, String>,
+    context: Context,
+    client: OkHttpClient,
+    extraHeaders: Map<String, String>,
     refreshUrl: ((String) -> String?)? = null
 ) : DataSource {
     private var active: DataSource? = null
     private val http = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    private val local = DefaultDataSource(context, false)
     private val peer = PeerVideoDataSource()
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -286,7 +291,11 @@ private class SwitchingDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         val u = dataSpec.uri
-        active = if (u.scheme == "tricklenet" && u.host == "companion") peer else http
+        active = when {
+            u.scheme == "tricklenet" && u.host == "companion" -> peer
+            u.scheme == "file" || u.scheme == "content" -> local
+            else -> http
+        }
         return active!!.open(dataSpec)
     }
 
@@ -547,6 +556,7 @@ data class SearchEntry(val query: String, val mode: SearchMode, val at: Long = S
 
 class VideoRepository(private val context: Context) {
     fun mediaDataSourceFactory(): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
+        context,
         mediaClient,
         mapOf(
             "User-Agent" to STREAM_USER_AGENT,

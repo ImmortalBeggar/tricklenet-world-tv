@@ -1689,7 +1689,11 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.26)") {
+        item { SectionCard("Fixed in this version (1.0.27)") {
+            Text("• 📂 Offline downloads now play from Library: local file:// downloads use Media3's file data source instead of the HTTP/OkHttp stream client (which rejected 'file' URLs).")
+            Text("• 🎬 Merged video+audio offline downloads also play back together correctly.")
+        } }
+        item { SectionCard("Fixed in 1.0.26") {
             Text("• 🛡️ Root-cause 403 fix: streams now resolve via YouTube's current non-PO-gated IOS_PRODUCER client (H.264/mp4a), whose signed URLs accept bounded and mid-file Range requests — instead of PO-token-gated ANDROID URLs that 403 after ~256 KB.")
             Text("• 🔎 Pre-playback verification checks both the head and a mid-file 1 KB range, so a stream that would die a few seconds in is replaced before playback starts.")
             Text("• 📦 Playback and Downloads use matching 256 KB Range chunks, matching User-Agent and manual redirect handling; 302 with no Location now triggers fresh-link recovery.")
