@@ -2,7 +2,7 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.24 debug features
+## Current v1.0.25 debug features
 - Direct Piped/Invidious search + playback (normal mode)
 - **Merged adaptive playback**: normal mode merges the best *video-only* + *audio-only* adaptive streams (so video no longer becomes “audio only” on real links)
 - 2G / Tricklenet presets (audio-only, captions, frame skipping, low resolution, speed)
@@ -18,6 +18,12 @@
 - 🩺 Doctor tab: last resolved URL, player state/buffer, stream probe, log export, Open in VLC, copy/open resolved URL
 - Update check opens the releases page only (no silent self-update)
 
+### Fixed in 1.0.25
+- **Persistent HTTP 403 playback fix**: signed stream URLs are now *verified* with a tiny Range probe (following googlevideo 302s manually) before playback starts; if the device's egress IP is rejected, the app switches to a verified fresh source instead of starting ExoPlayer on a broken URL.
+- Multi-client YouTube Innertube re-resolution (ANDROID / ANDROID_VR / older ANDROID / TVHTML5) plus a bounded Piped/Invidious mirror fallback when direct googlevideo URLs 403.
+- Mid-stream 403 recovery records and avoids bad edge hosts, prefers role-matched re-resolved URLs over futile `rrN` hopping, and auto-retries up to 3 times (including `ERROR_CODE_IO_UNSPECIFIED` from the custom DataSource) off the main thread.
+- Downloads also refresh & re-verify the signed URL once when a 403 occurs.
+
 ### Fixed in 1.0.24
 - Fullscreen now truly fills/stretches the screen (not just rotate the app window).
 - Real visible Download action saves the playing video to Library for offline playback.
@@ -26,7 +32,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.24.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.25.apk`
 
 ## Build
 ```bash

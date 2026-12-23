@@ -69,7 +69,10 @@ import androidx.media3.ui.PlayerView
 import com.tricklenet.tv.data.*
 import com.tricklenet.tv.companion.*
 import com.tricklenet.tv.service.CompanionService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.lifecycle.lifecycleScope
 import java.util.Locale
 
 private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
@@ -93,6 +96,7 @@ class HomeActivity : ComponentActivity() {
     private val isPlayingState = mutableStateOf(false)
     private val isFullscreenState = mutableStateOf(false)
     private var playbackFailed = false
+    private var autoRetryCount = 0
     private var nowTitle: String = "Tricklenet World TV"
     private var nowDetail: String = ""
     private var tts: TextToSpeech? = null
@@ -154,31 +158,50 @@ class HomeActivity : ComponentActivity() {
                 playerStatus.value = "Playback error: ${error.errorCodeName} - $msg $cause"
                 TvLog.add("PLAYER", "onPlayerError ${error.errorCodeName} msg=$msg cause=$cause")
                 updatePlaybackNotification(exo.isPlaying)
-                // Auto-recover once from a stale/expired signed URL (HTTP 403) by re-resolving.
+                // Auto-recover from HTTP 403 by re-resolving & verifying fresh URLs off the main thread.
+                // Our DataSource throws IOException("HTTP 403..."), which Media3 reports as
+                // ERROR_CODE_IO_UNSPECIFIED (not BAD_HTTP_STATUS) - accept both.
                 val r = repoRef
                 val text = "$msg $cause"
-                if (r != null && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && text.contains("403")) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        try {
-                            val fresh = r.retryFreshForCurrent()
-                            if (fresh != null) {
-                                TvLog.add("PLAYER", "auto-retry after 403: newHost=${runCatching { Uri.parse(fresh.primaryUrl ?: "").host }.getOrNull()}")
-                                playbackFailed = false
-                                playerStatus.value = "Stream link expired (403) - refreshed, resuming…"
-                                val src: MediaSource = if (!fresh.audioOnly && fresh.isMerged && fresh.videoUrl != null && fresh.audioUrl != null) {
-                                    MergingMediaSource(
-                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.videoUrl))),
-                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.audioUrl)))
-                                    )
-                                } else {
-                                    ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.primaryUrl ?: return@postDelayed)))
+                val is403 = text.contains("403") && (
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                )
+                if (r != null && is403 && autoRetryCount < 3) {
+                    autoRetryCount++
+                    playerStatus.value = "Stream link expired (403) - refreshing ($autoRetryCount/3)…"
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val fresh = try { r.retryFreshForCurrent() } catch (_: Exception) { null }
+                        withContext(Dispatchers.Main) {
+                            if (fresh == null) {
+                                playerStatus.value = "Playback blocked (HTTP 403). Try another video, Normal mode, or Companion."
+                                TvLog.add("PLAYER", "auto-retry $autoRetryCount/3 failed to verify a fresh URL")
+                                return@withContext
+                            }
+                            TvLog.add("PLAYER", "auto-retry $autoRetryCount/3 verified: merged=${fresh.isMerged}")
+                            playbackFailed = false
+                            playerStatus.value = "Stream refreshed - resuming…"
+                            try {
+                                val v = fresh.videoUrl
+                                val a = fresh.audioUrl
+                                val src: MediaSource = when {
+                                    !fresh.audioOnly && fresh.isMerged && v != null && a != null ->
+                                        MergingMediaSource(
+                                            ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(v))),
+                                            ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(a)))
+                                        )
+                                    fresh.primaryUrl != null ->
+                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.primaryUrl)))
+                                    else -> return@withContext
                                 }
                                 exo.setMediaSource(src)
                                 exo.prepare()
                                 exo.playWhenReady = true
+                            } catch (e: Exception) {
+                                TvLog.add("PLAYER", "auto-retry source error: ${e.javaClass.simpleName} ${e.message?.take(80)}")
                             }
-                        } catch (_: Exception) {}
-                    }, 400)
+                        }
+                    }
                 }
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -274,6 +297,7 @@ class HomeActivity : ComponentActivity() {
                     loading = true
                     playerStatus.value = ""
                     playbackFailed = false
+                    this@HomeActivity.autoRetryCount = 0
                     status = "Resolving streams..."
                     nowPlaying = item
                     showPlayer = true
@@ -334,15 +358,19 @@ class HomeActivity : ComponentActivity() {
                             loading = false
                             return@launch
                         }
-                        val finalPlayable = playable.copy(
+                        val relayed = playable.copy(
                             videoUrl = playable.videoUrl?.let { repo.applyRelay(it, profile, relayUrl, companionUrl) },
                             audioUrl = playable.audioUrl?.let { repo.applyRelay(it, profile, relayUrl, companionUrl) },
                         )
+                        // Verify signed URLs before playback; on 403 switch to a verified fresh source.
+                        val finalPlayable = withContext(Dispatchers.IO) {
+                            repo.verifyPlayableForStart(id, relayed, profile) ?: relayed
+                        }
                         val finalUrl = finalPlayable.primaryUrl ?: picked
                         lastResolvedUrl = finalUrl
                         lastResolvedHost = runCatching { Uri.parse(finalUrl).host ?: "" }.getOrDefault("")
                         lastPlayable = finalPlayable
-                        TvLog.add("PLAY", "resolve playable label=${finalPlayable.label} merged=${finalPlayable.isMerged} audioOnly=${finalPlayable.audioOnly} audio=${finalPlayable.audioUrl != null}")
+                        TvLog.add("PLAY", "resolve playable label=${finalPlayable.label} merged=${finalPlayable.isMerged} audioOnly=${finalPlayable.audioOnly} audio=${finalPlayable.audioUrl != null} host=$lastResolvedHost")
                         streamTitle = info.title.ifBlank { item.title }
                         streamDesc = info.description.take(1200)
                         captionTracks = info.captions
@@ -487,7 +515,7 @@ class HomeActivity : ComponentActivity() {
             }
 
             fun startDownload() {
-                val plan = lastPlayable ?: run { toast("Play a video first, then download the same stream."); return }
+                val initialPlan = lastPlayable ?: run { toast("Play a video first, then download the same stream."); return }
                 val item = nowPlaying ?: run { toast("Play a video first, then download."); return }
                 if (downloadBusy) { toast("Download already running…"); return }
                 val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
@@ -495,7 +523,8 @@ class HomeActivity : ComponentActivity() {
                     downloadBusy = true
                     downloadProgress = "⬇️ Starting download…"
                     status = downloadProgress
-                    val res = MediaDownloader.download(
+                    var plan = initialPlan
+                    var res = MediaDownloader.download(
                         baseClient = repo.mediaClient,
                         repo = lib,
                         videoId = id,
@@ -508,6 +537,29 @@ class HomeActivity : ComponentActivity() {
                             status = downloadProgress
                         },
                     )
+                    // If the signed URL expired (403), resolve & verify a fresh one and retry once.
+                    if (!res.ok && !res.cancelled && res.error.contains("403")) {
+                        downloadProgress = "⬇️ Link expired - refreshing…"
+                        status = downloadProgress
+                        val fresh = withContext(Dispatchers.IO) { repo.retryFreshForCurrent() }
+                        if (fresh != null) {
+                            plan = fresh
+                            lastPlayable = fresh
+                            res = MediaDownloader.download(
+                                baseClient = repo.mediaClient,
+                                repo = lib,
+                                videoId = id,
+                                title = streamTitle.ifBlank { item.title },
+                                uploader = item.uploader,
+                                playable = plan,
+                                tierLabel = if (plan.audioOnly) "audio" else plan.label.ifBlank { "video" },
+                                onProgress = { bytes ->
+                                    downloadProgress = "⬇️ Downloaded ${formatBytes(bytes)}…"
+                                    status = downloadProgress
+                                },
+                            )
+                        }
+                    }
                     downloadBusy = false
                     if (res.ok) {
                         val msg = "✅ Saved to Library • ${formatBytes(res.bytes)}"
@@ -1637,7 +1689,13 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.24)") {
+        item { SectionCard("Fixed in this version (1.0.25)") {
+            Text("• 🛡️ Persistent HTTP 403 fix: stream URLs are verified before playback starts (tiny Range probe); if your network's IP is rejected, the app automatically switches to a verified fresh link from another YouTube client profile or a mirror.")
+            Text("• 🔁 Mid-stream 403 recovery now avoids bad server edges, refreshes only the broken track (video or audio), and retries up to 3 times without freezing the screen.")
+            Text("• ⬇️ Downloads also refresh an expired link on 403 and retry once.")
+            Text("• ⛶ Fullscreen fills the screen; real Download; video publish date/age + upload-time search filter; Help & Tips (from 1.0.24).")
+        } }
+        item { SectionCard("Fixed in 1.0.24") {
             Text("• ⛶ Fullscreen now truly fills the screen (rotates to landscape and stretches the video edge-to-edge instead of just rotating the window).")
             Text("• ⬇️ Real Download button on the Home player — saves the stream you are playing to Library for offline re-watch.")
             Text("• 🛡️ Mid-stream HTTP 403s no longer stop playback: the app switches to another server edge and refreshes the link automatically; audio-only and normal video keep going.")

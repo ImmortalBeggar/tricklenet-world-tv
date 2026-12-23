@@ -38,6 +38,25 @@ import java.util.concurrent.TimeUnit
  * YouTube's signed URLs are bound to the client IP; using one client keeps
  * resolution and playback on the same IP/route and avoids HTTP 403.
  */
+
+private fun resolveLocationUrl(currentUrl: String, location: String): String? = try {
+    val base = Uri.parse(currentUrl)
+    val ref = Uri.parse(location)
+    val resolved = if (ref.isAbsolute) ref else {
+        // Resolve relative against base
+        Uri.parse(java.net.URI(currentUrl).resolve(location).toString())
+    }
+    resolved.toString()
+} catch (_: Exception) { null }
+/** rr3---sn-xxxx.googlevideo.com -> the same signed URL on other rrN edges (signature stays valid). */
+private fun alternateEdgeUrls(url: String): List<String> {
+    val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return emptyList()
+    val m = Regex("^rr(\\d+)(---.+)$").find(host) ?: return emptyList()
+    val cur = m.groupValues[1]
+    val rest = m.groupValues[2]
+    return listOf("1", "2", "3", "4", "5").filter { it != cur }.map { n -> url.replaceFirst("://$host", "://rr$n$rest") }
+}
+
 class TricklenetOkHttpDataSource(
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
@@ -59,14 +78,16 @@ class TricklenetOkHttpDataSource(
         remaining = dataSpec.length
         var lastCode = -1
         var lastHost = runCatching { dataSpec.uri.host }.getOrNull() ?: "?"
-        var refreshed = false
+        var refreshes = 0
         val tried = mutableSetOf<String>()
+        val badHosts = mutableSetOf<String>()
         var attempts = 0
-        while (attempts < 8) {
+        var redirects = 0
+        val originUrl = initialUrl
+        while (attempts < 10) {
             attempts++
             val clen = Regex("(?<=[?&])clen=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            // Stream up to 4 MB per request: far fewer separate HTTP requests (and far fewer chances to
-            // hit a rate-limited 403) than 128 KB chunks, while still resuming at a seek position.
+            // 4 MB per request: fewer requests (fewer 403 chances) while still resumable.
             val maxChunk = 4L * 1024L * 1024L
             val end = run {
                 val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
@@ -95,6 +116,20 @@ class TricklenetOkHttpDataSource(
                 val code = resp.code
                 val finalHost = resp.request.url.host
                 lastHost = finalHost
+                if (code in 300..399) {
+                    val loc = resp.header("Location")
+                    resp.close(); resp = null; response = null
+                    val next = loc?.let { resolveLocationUrl(currentUrl, it) }
+                    if (next != null && redirects < 5) {
+                        redirects++
+                        TvLog.add("PLAYER", "redirect $code -> host=${runCatching { Uri.parse(next).host }.getOrNull()}")
+                        currentUrl = next
+                        continue
+                    }
+                    lastCode = code
+                    TvLog.add("PLAYER", "redirect $code with no usable Location")
+                    break
+                }
                 if (resp.isSuccessful) {
                     val cr = resp.header("Content-Range")
                     val bodyLen = resp.body?.contentLength() ?: -1L
@@ -119,28 +154,39 @@ class TricklenetOkHttpDataSource(
                 lastCode = code
                 val errBody = runCatching { resp.body?.string()?.take(120) }.getOrNull().orEmpty().replace("\n", " ")
                 TvLog.add("PLAYER", "http=$code host=$finalHost range=$rangeHdr body=${errBody.take(100)}")
-                resp.close()
-                resp = null
-                response = null
+                resp.close(); resp = null; response = null
                 if (code == 403 || code == 410) {
                     tried += currentUrl
-                    // 1) Same signed URL on a different edge host: swapping the rrN--- prefix makes
-                    //    googlevideo 302 to a different live edge (the query/signature stays valid).
-                    var next: String? = alternateEdgeUrls(currentUrl).firstOrNull { it !in tried }
-                    // 2) Still blocked: re-resolve the video for a freshly signed URL.
-                    if (next == null && !refreshed) {
-                        refreshed = true
-                        val refresh = refreshUrl
-                        val fresh = if (refresh != null) runCatching { refresh.invoke(currentUrl) }.getOrNull() else null
-                        if (!fresh.isNullOrBlank() && fresh !in tried) {
-                            next = fresh
-                            TvLog.add("PLAYER", "403 -> re-resolved URL newHost=${runCatching { Uri.parse(fresh).host }.getOrNull()}")
+                    badHosts += finalHost
+                    // Avoid a 403 storm: prefer a freshly re-resolved signed URL (mapped to this role).
+                    // rrN edge hopping often lands on blocked edges for this client, so prefer re-resolve.
+                    // Cache prevents parallel merged streams from re-resolving.
+                    var next: String? = null
+                    val refresh = refreshUrl
+                    if (refresh != null && refreshes < 4) {
+                        refreshes++
+                        try { Thread.sleep(if (refreshes == 1) 400L else 1000L) } catch (_: InterruptedException) {}
+                        val fresh = runCatching { refresh.invoke(currentUrl) }.getOrNull()
+                        if (!fresh.isNullOrBlank() && fresh != currentUrl && fresh !in tried) {
+                            val freshHost = runCatching { Uri.parse(fresh).host }.getOrNull()
+                            if (freshHost == null || freshHost !in badHosts) {
+                                next = fresh
+                                TvLog.add("PLAYER", "403 -> re-resolved URL newHost=$freshHost")
+                            } else {
+                                TvLog.add("PLAYER", "403 -> re-resolved host also bad ($freshHost), will try alternate edge")
+                            }
                         }
                     }
-                    if (next != null) {
+                    if (next == null) {
+                        // try a different rrN edge derived from the ORIGINAL URL (not a bad redirect target)
+                        next = alternateEdgeUrls(originUrl).firstOrNull { u ->
+                            u !in tried && (runCatching { Uri.parse(u).host }.getOrNull() !in badHosts)
+                        }
+                    }
+                    if (next != null && next != currentUrl) {
                         currentUrl = next
                         TvLog.add("PLAYER", "403 -> retrying host=${runCatching { Uri.parse(next).host }.getOrNull()}")
-                        try { Thread.sleep(250) } catch (_: InterruptedException) {}
+                        try { Thread.sleep(200) } catch (_: InterruptedException) {}
                         continue
                     }
                 }
@@ -153,15 +199,6 @@ class TricklenetOkHttpDataSource(
             }
         }
         throw java.io.IOException("HTTP $lastCode while opening stream (host=$lastHost)")
-    }
-
-    /** rr3---sn-xxxx.googlevideo.com -> the same signed URL on rr1/rr2/rr3 (302 to another live edge). */
-    private fun alternateEdgeUrls(url: String): List<String> {
-        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return emptyList()
-        val m = Regex("^rr(\\d+)(---.+)$").find(host) ?: return emptyList()
-        val cur = m.groupValues[1]
-        val rest = m.groupValues[2]
-        return listOf("1", "2", "3", "4").filter { it != cur }.map { n -> url.replaceFirst("://$host", "://rr$n$rest") }
     }
 
     private fun skipFully(source: BufferedSource, count: Long) {
@@ -513,53 +550,317 @@ class VideoRepository(private val context: Context) {
     @Volatile private var currentPlayable: PlayableSource? = null
     @Volatile private var activeProfile: ContentProfile? = null
     @Volatile private var lastRefreshAt: Long = 0L
+    /** Cache fresh signed URLs so subsequent chunk opens don't re-trigger 403 storms. */
+    private val freshUrlCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Cache a fresh PlayableSource per video to avoid re-resolving for every parallel stream. */
+    @Volatile private var freshPlayableForId: Pair<String, PlayableSource>? = null
+    /** Hosts that already 403'd for the current playback; avoid returning them again. */
+    private val badHostsForPlayback = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     fun rememberPlayback(videoId: String?, playable: PlayableSource?, profile: ContentProfile?) {
         currentVideoId = videoId
         currentPlayable = playable
         activeProfile = profile
+        freshUrlCache.clear()
+        freshPlayableForId = null
+        cachedCandidates = null
+        badHostsForPlayback.clear()
     }
 
-    /** Called from the player error listener: re-resolves the current video and returns fresh URLs. */
+    /** Innertube client profiles to try when a signed URL 403s (different signature/IP binding). */
+    private fun retryClients() = listOf(
+        Triple("ANDROID", innerTubeClientVersion, "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip"),
+        Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip"),
+        Triple("ANDROID", "19.44.38", "com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip"),
+        Triple("TVHTML5", "7.20250101.18.00", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"),
+    )
+
+    private data class CandidateUrls(
+        val audio: List<String>,
+        val video: List<String>,
+        val playable: PlayableSource
+    )
+
+    @Volatile private var cachedCandidates: Pair<String, List<CandidateUrls>>? = null
+
+    /** Bounded third-party mirror lookup for 403 recovery (does not affect normal resolution). */
+    private fun fetchMirrorStreams(videoId: String): StreamInfo? {
+        val fast = client.newBuilder().callTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+        for (base in pipedInstances.take(3)) {
+            try {
+                val req = Request.Builder().url("$base/streams/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
+                fast.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val o = JSONObject(resp.body?.string() ?: return@use)
+                    val vids = mutableListOf<MediaVariant>()
+                    val auds = mutableListOf<MediaVariant>()
+                    val va = o.optJSONArray("videoStreams") ?: JSONArray()
+                    for (i in 0 until va.length()) {
+                        val v = va.optJSONObject(i) ?: continue
+                        val u = v.optString("url").ifBlank { null } ?: continue
+                        vids += MediaVariant(u, v.optInt("height", 144), v.optInt("bitrate", 200000), v.optString("mimeType", ""))
+                    }
+                    val aa = o.optJSONArray("audioStreams") ?: JSONArray()
+                    for (i in 0 until aa.length()) {
+                        val a = aa.optJSONObject(i) ?: continue
+                        val u = a.optString("url").ifBlank { null } ?: continue
+                        auds += MediaVariant(u, 0, a.optInt("bitrate", 64000), a.optString("mimeType", ""))
+                    }
+                    if (vids.isNotEmpty() || auds.isNotEmpty()) {
+                        TvLog.add("PLAYER", "403 recovery mirror OK: ${base.removePrefix("https://")}")
+                        return StreamInfo(
+                            videoUrl = vids.firstOrNull { !it.mime.contains("video_only") }?.url ?: vids.firstOrNull()?.url,
+                            audioUrl = auds.minByOrNull { it.bitrate }?.url,
+                            title = o.optString("title", "Video"),
+                            videoMuxed = vids.any { it.mime.contains("video/mp4") && it.mime.contains("audio/") },
+                            adaptiveVideo = vids.sortedBy { it.bitrate },
+                            adaptiveAudio = auds.sortedBy { it.bitrate },
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                TvLog.add("PLAYER", "mirror ${base.removePrefix("https://")}: ${e.javaClass.simpleName}")
+            }
+        }
+        for (base in invidiousInstances.take(3)) {
+            try {
+                val req = Request.Builder().url("$base/api/v1/videos/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
+                fast.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val o = JSONObject(resp.body?.string() ?: return@use)
+                    val vids = mutableListOf<MediaVariant>()
+                    val auds = mutableListOf<MediaVariant>()
+                    val fs = o.optJSONArray("formatStreams") ?: JSONArray()
+                    for (i in 0 until fs.length()) {
+                        val v = fs.optJSONObject(i) ?: continue
+                        val u = v.optString("url").ifBlank { null } ?: continue
+                        vids += MediaVariant(u, v.optInt("height", 144), v.optString("bitrate").toIntOrNull() ?: 200000, v.optString("type", ""))
+                    }
+                    val aa = o.optJSONArray("adaptiveFormats") ?: JSONArray()
+                    for (i in 0 until aa.length()) {
+                        val a = aa.optJSONObject(i) ?: continue
+                        val type = a.optString("type", "")
+                        if (!type.startsWith("audio/")) continue
+                        val u = a.optString("url").ifBlank { null } ?: continue
+                        auds += MediaVariant(u, 0, a.optString("bitrate").toIntOrNull() ?: 64000, type)
+                    }
+                    if (vids.isNotEmpty() || auds.isNotEmpty()) {
+                        TvLog.add("PLAYER", "403 recovery mirror OK: ${base.removePrefix("https://")}")
+                        return StreamInfo(
+                            videoUrl = vids.minByOrNull { it.height }?.url,
+                            audioUrl = auds.minByOrNull { it.bitrate }?.url,
+                            title = o.optString("title", "Video"),
+                            videoMuxed = vids.any { it.mime.contains("audio/") },
+                            adaptiveVideo = vids.sortedBy { it.bitrate },
+                            adaptiveAudio = auds.sortedBy { it.bitrate },
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                TvLog.add("PLAYER", "mirror ${base.removePrefix("https://")}: ${e.javaClass.simpleName}")
+            }
+        }
+        return null
+    }
+
+    private fun collectCandidates(videoId: String, profile: ContentProfile): List<CandidateUrls> {
+        val cache = cachedCandidates
+        if (cache != null && cache.first == videoId) return cache.second
+        val list = mutableListOf<CandidateUrls>()
+        val seen = mutableSetOf<String>()
+        fun add(info: StreamInfo?) {
+            if (info == null) return
+            val p = resolvePlayable(info, profile)
+            val audio = (info.adaptiveAudio.sortedBy { it.bitrate }.map { it.url } + listOfNotNull(info.audioUrl))
+                .distinct().filter { seen.add("a|$it") }
+            val video = (info.adaptiveVideo.sortedBy { it.bitrate }.map { it.url } + listOfNotNull(info.videoUrl))
+                .distinct().filter { seen.add("v|$it") }
+            if (audio.isNotEmpty() || video.isNotEmpty()) list += CandidateUrls(audio, video, p)
+        }
+        for ((name, ver, ua) in retryClients()) {
+            add(fetchInnertubeStreams(videoId, name, ver, ua, log = false))
+        }
+        // Last resort: mirrors sign/proxy URLs from their own egress IP, so they can work when
+        // this device's IP is rejected by direct googlevideo URLs. Keep the list short for 2G.
+        add(fetchMirrorStreams(videoId))
+        TvLog.add("PLAYER", "403 recovery candidates: ${list.size} client responses, audio=${list.sumOf { it.audio.size }} video=${list.sumOf { it.video.size }}")
+        cachedCandidates = videoId to list
+        return list
+    }
+
+    /**
+     * Verifies a URL actually serves bytes (following googlevideo 302s manually) and returns the
+     * final URL that returned 2xx. This prevents handing ExoPlayer another URL that just 302s to
+     * a blocked edge and 403s.
+     */
+    private fun probePlayableUrl(url: String): String? {
+        var cur = url
+        val seen = mutableSetOf<String>()
+        for (hop in 0..4) {
+            if (!seen.add(cur)) return null
+            val req = Request.Builder().url(cur)
+                .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
+                .header("Referer", "https://www.youtube.com/")
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=0-1023")
+                .get().build()
+            try {
+                probeClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val final = resp.request.url.toString()
+                        if (hop > 0) TvLog.add("PLAYER", "probe ok http=${resp.code} after $hop redirect(s) host=${resp.request.url.host}")
+                        return final
+                    }
+                    if (resp.code in 300..399) {
+                        val loc = resp.header("Location") ?: return null
+                        val next = resolveLocationUrl(cur, loc) ?: return null
+                        TvLog.add("PLAYER", "probe redirect ${resp.code} -> host=${runCatching { Uri.parse(next).host }.getOrNull()}")
+                        cur = next
+                        continue
+                    }
+                    TvLog.add("PLAYER", "probe http=${resp.code} host=${resp.request.url.host}")
+                    badHostsForPlayback += resp.request.url.host
+                    return null
+                }
+            } catch (e: Exception) {
+                TvLog.add("PLAYER", "probe ${e.javaClass.simpleName}: ${e.message?.take(60)}")
+                return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Verifies direct googlevideo URLs before playback starts. If the signed URLs 403 on this
+     * device's egress IP, switch immediately to a verified fresh source (multi-client innertube
+     * or mirror) so ExoPlayer never starts on a known-broken URL.
+     */
+    fun verifyPlayableForStart(
+        videoId: String?,
+        playable: PlayableSource,
+        profile: ContentProfile
+    ): PlayableSource? {
+        if (videoId == null) return playable
+        rememberPlayback(videoId, playable, profile)
+        val v = playable.videoUrl
+        val a = playable.audioUrl
+        val isGoogle = { u: String -> runCatching { Uri.parse(u).host }.getOrNull().orEmpty().contains("googlevideo") }
+        if (listOfNotNull(v, a).none(isGoogle)) return playable
+        val nv = v?.let { if (isGoogle(it)) probePlayableUrl(it) else it }
+        if (v != null && nv == null) return retryFreshForCurrent()
+        val na = a?.let { if (isGoogle(it)) probePlayableUrl(it) else it }
+        if (a != null && na == null) return retryFreshForCurrent()
+        val updated = playable.copy(videoUrl = nv, audioUrl = na)
+        currentPlayable = updated
+        freshPlayableForId = videoId to updated
+        return updated
+    }
+
+    /** Called from the player error listener: re-resolves and verifies fresh URLs for the whole source. */
     fun retryFreshForCurrent(): PlayableSource? {
         val id = currentVideoId ?: return null
         val profile = activeProfile ?: runBlocking { currentProfile() } ?: normalProfile
+        cachedCandidates = null
         return try {
-            val fresh = runBlocking { fetchStreamsDirect(id) } ?: return null
-            val p = resolvePlayable(fresh, profile)
-            currentPlayable = p
-            lastRefreshAt = System.currentTimeMillis()
-            p
+            val old = currentPlayable
+            for (c in collectCandidates(id, profile)) {
+                var v: String? = null
+                var a: String? = null
+                if (old?.audioOnly == true || (old?.videoUrl == null && old?.audioUrl != null)) {
+                    for (u in c.audio) { a = probePlayableUrl(u); if (a != null) break }
+                    if (a != null) {
+                        val p = PlayableSource(null, a, audioOnly = true, label = "Audio")
+                        currentPlayable = p; freshPlayableForId = id to p; lastRefreshAt = System.currentTimeMillis()
+                        return p
+                    }
+                    continue
+                }
+                for (u in c.video) { v = probePlayableUrl(u); if (v != null) break }
+                if (v == null) continue
+                if (old?.isMerged == true || c.playable.isMerged) {
+                    for (u in c.audio) { a = probePlayableUrl(u); if (a != null) break }
+                    if (a == null) continue
+                }
+                val p = if (a != null) PlayableSource(v, a, false, true, c.playable.label)
+                        else PlayableSource(v, null, false, false, c.playable.label)
+                currentPlayable = p; freshPlayableForId = id to p; lastRefreshAt = System.currentTimeMillis()
+                old?.videoUrl?.let { freshUrlCache[it] = v }
+                old?.audioUrl?.let { a?.let { na -> freshUrlCache[it] = na } }
+                TvLog.add("PLAYER", "auto-retry verified: merged=${p.isMerged} host=${runCatching { Uri.parse(v).host }.getOrNull()}")
+                return p
+            }
+            null
         } catch (e: Exception) {
             TvLog.add("PLAYER", "retryFreshForCurrent failed: ${e.javaClass.simpleName} ${e.message?.take(60)}")
             null
         }
     }
 
-    /** Called from the player thread on HTTP 403. Re-resolves the video and returns a fresh URL for the same role. */
+    /** Called from the player thread on HTTP 403. Re-resolves and verifies a fresh URL for the same role. */
+    @Synchronized
     private fun refreshSignedUrl(oldUrl: String): String? {
         val id = currentVideoId ?: return null
-        // No throttle: on a throttled 2G link the 8 s window used to return null right when the
-        // DataSource needed the fresh URL, turning a recoverable 403 into a fatal playback stop.
-        return try {
-            val fresh = kotlinx.coroutines.runBlocking { fetchStreamsDirect(id) } ?: return null
-            val profile = activeProfile ?: normalProfile
-            val newPlayable = resolvePlayable(fresh, profile)
-            val old = currentPlayable
-            val newUrl = when {
-                old?.audioUrl != null && oldUrl == old.audioUrl -> newPlayable.audioUrl
-                old?.videoUrl != null && oldUrl == old.videoUrl -> newPlayable.videoUrl
-                else -> newPlayable.primaryUrl
-            } ?: newPlayable.primaryUrl
-            if (newUrl != null && newUrl != oldUrl) {
-                currentPlayable = newPlayable
-                TvLog.add("PLAYER", "refreshed signed URL (role=${if (oldUrl == old?.audioUrl) "audio" else "video"})")
-            }
-            newUrl
-        } catch (e: Exception) {
-            TvLog.add("PLAYER", "refresh failed: ${e.javaClass.simpleName} ${e.message?.take(60)}")
-            null
+        val oldHost = runCatching { Uri.parse(oldUrl).host }.getOrNull()
+        if (oldHost != null) badHostsForPlayback += oldHost
+        // A previously verified URL for this exact stale URL is the fastest recovery.
+        freshUrlCache[oldUrl]?.let { cached ->
+            if (cached != oldUrl && runCatching { Uri.parse(cached).host }.getOrNull() !in badHostsForPlayback) return cached
         }
+        val old = currentPlayable
+        val role = when {
+            old?.audioUrl != null && (oldUrl == old.audioUrl || sameSignedStream(oldUrl, old.audioUrl)) -> "audio"
+            old?.videoUrl != null && (oldUrl == old.videoUrl || sameSignedStream(oldUrl, old.videoUrl)) -> "video"
+            else -> "any"
+        }
+        val profile = activeProfile ?: normalProfile
+        val tried = mutableSetOf<String>(oldUrl)
+        for (c in collectCandidates(id, profile)) {
+            val pool = when (role) {
+                "audio" -> c.audio
+                "video" -> c.video
+                else -> c.video + c.audio
+            }
+            for (u in pool) {
+                if (u in tried || runCatching { Uri.parse(u).host }.getOrNull() in badHostsForPlayback) continue
+                tried += u
+                val verified = probePlayableUrl(u) ?: continue
+                if (verified in tried) continue
+                tried += verified
+                freshUrlCache[oldUrl] = verified
+                if (role == "audio") old?.audioUrl?.let { freshUrlCache[it] = verified }
+                if (role == "video") old?.videoUrl?.let { freshUrlCache[it] = verified }
+                currentPlayable = when (role) {
+                    "audio" -> c.playable.copy(audioUrl = verified)
+                    "video" -> c.playable.copy(videoUrl = verified)
+                    else -> c.playable
+                }
+                freshPlayableForId = id to (currentPlayable ?: c.playable)
+                lastRefreshAt = System.currentTimeMillis()
+                TvLog.add("PLAYER", "403 -> verified fresh URL role=$role host=${runCatching { Uri.parse(verified).host }.getOrNull()}")
+                return verified
+            }
+        }
+        TvLog.add("PLAYER", "403 recovery: no verified URL available for role=$role")
+        return null
+    }
+
+    private fun mapFreshUrl(oldUrl: String, old: PlayableSource?, fresh: PlayableSource): String? {
+        return when {
+            old?.audioUrl != null && oldUrl == old.audioUrl -> fresh.audioUrl ?: fresh.primaryUrl
+            old?.videoUrl != null && oldUrl == old.videoUrl -> fresh.videoUrl ?: fresh.primaryUrl
+            old?.audioUrl != null && sameSignedStream(oldUrl, old.audioUrl) -> fresh.audioUrl ?: fresh.primaryUrl
+            old?.videoUrl != null && sameSignedStream(oldUrl, old.videoUrl) -> fresh.videoUrl ?: fresh.primaryUrl
+            else -> fresh.primaryUrl
+        }
+    }
+
+    /** Same stream identity ignoring rrN host differences. */
+    private fun sameSignedStream(a: String, b: String): Boolean {
+        if (a == b) return true
+        return try {
+            val ua = Uri.parse(a); val ub = Uri.parse(b)
+            ua.path == ub.path && ua.getQueryParameter("id") == ub.getQueryParameter("id") && ua.getQueryParameter("itag") == ub.getQueryParameter("itag")
+        } catch (_: Exception) { false }
     }
 
     // YouTube signs stream URLs with the requesting IP. Pin OkHttp to IPv4 so the
@@ -580,15 +881,23 @@ class VideoRepository(private val context: Context) {
         .followSslRedirects(true)
         .build()
 
-    // Media playback client: same pinned IPv4 client (follows googlevideo redirects, which are
-    // normal and signed). 403s are recovered by the DataSource re-resolving a fresh URL or by
-    // switching the rrN edge prefix. callTimeout is disabled here: a throttled 2G media read must
-    // never be killed mid-body by a wall-clock cap (connect/read timeouts still bound stalls).
+    // Media playback client: pinned IPv4, NO automatic redirect following (we handle redirects
+    // manually in the DataSource so a redirect to a bad/blocked edge doesn't become a silent 403).
+    // callTimeout disabled: a throttled 2G media read must never be killed mid-body.
     val mediaClient: OkHttpClient = client.newBuilder()
-        .followRedirects(true)
-        .followSslRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .callTimeout(0, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    // Short-lived client for verifying candidate URLs before playback (fail fast on 2G).
+    private val probeClient: OkHttpClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .build()
 
     // YouTube's own player/search API - avoids unreliable public Piped/Invidious mirrors.
@@ -975,127 +1284,144 @@ class VideoRepository(private val context: Context) {
 
     /** Resolve directly against YouTube's Innertube API (no third-party instances). */
     suspend fun fetchStreamsDirect(videoId: String): StreamInfo? = withContext(Dispatchers.IO) {
-        try {
-            val payload = JSONObject().apply {
-                put("context", JSONObject().apply {
-                    put("client", JSONObject().apply {
-                        put("clientName", "ANDROID")
-                        put("clientVersion", innerTubeClientVersion)
-                        put("androidSdkVersion", 30)
-                        put("hl", "en")
-                        put("gl", "US")
-                    })
+        val info = fetchInnertubeStreams(videoId, "ANDROID", innerTubeClientVersion,
+            "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip", 30, log = true)
+            ?: return@withContext null
+        // The ANDROID player response carries no publish date; the tiny WEB player call does
+        // (microformat.publishDate / uploadDate). Failure here must never block playback.
+        val dateInfo = fetchUploadDateWeb(videoId)
+        info.copy(published = dateInfo.first, publishedAt = dateInfo.second)
+    }
+
+    /**
+     * Lean Innertube player call for a chosen client profile. Used both for normal resolution and
+     * for 403 recovery (where switching client/version yields a differently-signed URL).
+     */
+    private fun fetchInnertubeStreams(
+        videoId: String,
+        clientName: String,
+        clientVersion: String,
+        userAgent: String,
+        sdkVersion: Int = 30,
+        log: Boolean = false
+    ): StreamInfo? = try {
+        val payload = JSONObject().apply {
+            put("context", JSONObject().apply {
+                put("client", JSONObject().apply {
+                    put("clientName", clientName)
+                    put("clientVersion", clientVersion)
+                    if (clientName == "ANDROID" || clientName == "ANDROID_VR") put("androidSdkVersion", sdkVersion)
+                    put("hl", "en")
+                    put("gl", "US")
                 })
-                put("videoId", videoId)
-                put("contentCheckOk", true)
-                put("racyCheckOk", true)
-            }.toString()
-            val req = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?key=$innerTubeKey")
-                .header("Content-Type", "application/json; charset=utf-8")
-                .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
-                .post(payload.toRequestBody("application/json".toMediaType()))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    logResolve("YouTube direct HTTP ${resp.code}")
-                    return@use
-                }
-                val o = JSONObject(resp.body?.string() ?: return@use)
-                val play = o.optJSONObject("playabilityStatus")
-                val status = play?.optString("status", "") ?: ""
-                if (status != "OK") {
-                    val reason = play?.optString("reason", "").orEmpty()
-                    logResolve("YouTube direct: $status ${reason.take(60)}")
-                    return@use
-                }
-                val vd = o.optJSONObject("videoDetails") ?: JSONObject()
-                val title = vd.optString("title", "Video")
-                val desc = vd.optString("shortDescription", "")
-                val captions = mutableListOf<CaptionTrack>()
-                val tracks = o.optJSONObject("captions")
-                    ?.optJSONObject("playerCaptionsTracklistRenderer")
-                    ?.optJSONArray("captionTracks") ?: JSONArray()
-                for (i in 0 until tracks.length()) {
-                    val t = tracks.optJSONObject(i) ?: continue
-                    val code = t.optString("languageCode", "")
-                    val name = t.optJSONObject("name")?.optString("simpleText", code) ?: code
-                    val url = t.optString("baseUrl", "")
-                    if (url.isNotBlank()) captions.add(CaptionTrack(code, name, url))
-                }
-                val sd = o.optJSONObject("streamingData") ?: JSONObject()
-
-                // Progressive (video+audio) streams: prefer the smallest playable one for 2G.
-                var videoUrl: String? = null
-                var bestVideoScore = Int.MAX_VALUE
-                var progressiveHeight = 0
-                var progressiveBitrate = 0
-                val formats = sd.optJSONArray("formats") ?: JSONArray()
-                for (i in 0 until formats.length()) {
-                    val f = formats.optJSONObject(i) ?: continue
-                    val u = f.optString("url").ifBlank { null } ?: continue
-                    val br = f.optInt("bitrate", Int.MAX_VALUE)
-                    val h = f.optInt("height", 9999)
-                    val score = br + (h * 1000)
-                    if (score < bestVideoScore || videoUrl == null) {
-                        bestVideoScore = score
-                        videoUrl = u
-                        progressiveHeight = h
-                        progressiveBitrate = br
-                    }
-                }
-                val adaptive = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
-
-                val videoVariants = mutableListOf<MediaVariant>()
-                val audioVariants = mutableListOf<MediaVariant>()
-                for (i in 0 until adaptive.length()) {
-                    val f = adaptive.optJSONObject(i) ?: continue
-                    val type = f.optString("mimeType", "")
-                    val u = f.optString("url").ifBlank { null } ?: continue
-                    val br = f.optInt("bitrate", 500000)
-                    val h = f.optInt("height", 0)
-                    when {
-                        type.startsWith("video/") && h > 0 -> videoVariants += MediaVariant(u, h, br, type)
-                        type.startsWith("audio/") -> audioVariants += MediaVariant(u, 0, br, type)
-                    }
-                }
-                if (videoVariants.isEmpty() && videoUrl == null) {
-                    // Fallback: any adaptive video URL (even without height metadata).
-                    for (i in 0 until adaptive.length()) {
-                        val f = adaptive.optJSONObject(i) ?: continue
-                        if (!f.optString("mimeType", "").startsWith("video/")) continue
-                        val u = f.optString("url").ifBlank { null } ?: continue
-                        videoVariants += MediaVariant(u, f.optInt("height", 9999).takeIf { it > 0 } ?: 9999, f.optInt("bitrate", 500000), f.optString("mimeType", ""))
-                    }
-                }
-                if (videoUrl != null || videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
-                    logResolve("YouTube direct OK (prog=${videoUrl != null} v=${videoVariants.size} a=${audioVariants.size})")
-                    // The ANDROID player response carries no publish date; the tiny WEB player call does
-                    // (microformat.publishDate / uploadDate). Failure here must never block playback.
-                    val dateInfo = fetchUploadDateWeb(videoId)
-                    return@withContext StreamInfo(
-                        videoUrl = videoUrl,
-                        audioUrl = audioVariants.minByOrNull { it.bitrate }?.url,
-                        title = title,
-                        description = desc,
-                        captions = captions,
-                        videoMuxed = videoUrl != null,
-                        adaptiveVideo = videoVariants,
-                        adaptiveAudio = audioVariants,
-                        progressiveHeight = progressiveHeight,
-                        progressiveBitrate = progressiveBitrate,
-                        published = dateInfo.first,
-                        publishedAt = dateInfo.second,
-                        uploader = vd.optString("author", ""),
-                        views = formatViews(vd.optString("viewCount", "").toLongOrNull() ?: -1L),
-                    )
-                }
-                logResolve("YouTube direct: no playable URLs")
+            })
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+        }.toString()
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?key=$innerTubeKey")
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("User-Agent", userAgent)
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                if (log) logResolve("YouTube direct HTTP ${resp.code}")
+                return@use null
             }
-        } catch (e: Exception) {
-            logResolve("YouTube direct: ${e.javaClass.simpleName} ${e.message?.take(60).orEmpty()}")
+            val o = JSONObject(resp.body?.string() ?: return@use null)
+            val play = o.optJSONObject("playabilityStatus")
+            val status = play?.optString("status", "") ?: ""
+            if (status != "OK") {
+                if (log) logResolve("YouTube direct: $status ${play?.optString("reason", "")?.take(60).orEmpty()}")
+                return@use null
+            }
+            parseInnertubePlayer(o, clientName, log)
         }
+    } catch (e: Exception) {
+        if (log) logResolve("YouTube direct: ${e.javaClass.simpleName} ${e.message?.take(60).orEmpty()}")
         null
+    }
+
+    private fun parseInnertubePlayer(o: JSONObject, clientName: String, log: Boolean = false): StreamInfo? {
+        val vd = o.optJSONObject("videoDetails") ?: JSONObject()
+        val title = vd.optString("title", "Video")
+        val desc = vd.optString("shortDescription", "")
+        val captions = mutableListOf<CaptionTrack>()
+        val tracks = o.optJSONObject("captions")
+            ?.optJSONObject("playerCaptionsTracklistRenderer")
+            ?.optJSONArray("captionTracks") ?: JSONArray()
+        for (i in 0 until tracks.length()) {
+            val t = tracks.optJSONObject(i) ?: continue
+            val code = t.optString("languageCode", "")
+            val name = t.optJSONObject("name")?.optString("simpleText", code) ?: code
+            val url = t.optString("baseUrl", "")
+            if (url.isNotBlank()) captions.add(CaptionTrack(code, name, url))
+        }
+        val sd = o.optJSONObject("streamingData") ?: JSONObject()
+
+        // Progressive (video+audio) streams: prefer the smallest playable one for 2G.
+        var videoUrl: String? = null
+        var bestVideoScore = Int.MAX_VALUE
+        var progressiveHeight = 0
+        var progressiveBitrate = 0
+        val formats = sd.optJSONArray("formats") ?: JSONArray()
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val u = f.optString("url").ifBlank { null } ?: continue
+            val br = f.optInt("bitrate", Int.MAX_VALUE)
+            val h = f.optInt("height", 9999)
+            val score = br + (h * 1000)
+            if (score < bestVideoScore || videoUrl == null) {
+                bestVideoScore = score
+                videoUrl = u
+                progressiveHeight = h
+                progressiveBitrate = br
+            }
+        }
+        val adaptive = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
+
+        val videoVariants = mutableListOf<MediaVariant>()
+        val audioVariants = mutableListOf<MediaVariant>()
+        for (i in 0 until adaptive.length()) {
+            val f = adaptive.optJSONObject(i) ?: continue
+            val type = f.optString("mimeType", "")
+            val u = f.optString("url").ifBlank { null } ?: continue
+            val br = f.optInt("bitrate", 500000)
+            val h = f.optInt("height", 0)
+            when {
+                type.startsWith("video/") && h > 0 -> videoVariants += MediaVariant(u, h, br, type)
+                type.startsWith("audio/") -> audioVariants += MediaVariant(u, 0, br, type)
+            }
+        }
+        if (videoVariants.isEmpty() && videoUrl == null) {
+            for (i in 0 until adaptive.length()) {
+                val f = adaptive.optJSONObject(i) ?: continue
+                if (!f.optString("mimeType", "").startsWith("video/")) continue
+                val u = f.optString("url").ifBlank { null } ?: continue
+                videoVariants += MediaVariant(u, f.optInt("height", 9999).takeIf { it > 0 } ?: 9999, f.optInt("bitrate", 500000), f.optString("mimeType", ""))
+            }
+        }
+        if (videoUrl != null || videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
+            if (log) logResolve("YouTube direct OK (prog=${videoUrl != null} v=${videoVariants.size} a=${audioVariants.size})")
+            return StreamInfo(
+                videoUrl = videoUrl,
+                audioUrl = audioVariants.minByOrNull { it.bitrate }?.url,
+                title = title,
+                description = desc,
+                captions = captions,
+                videoMuxed = videoUrl != null,
+                adaptiveVideo = videoVariants,
+                adaptiveAudio = audioVariants,
+                progressiveHeight = progressiveHeight,
+                progressiveBitrate = progressiveBitrate,
+                uploader = vd.optString("author", ""),
+                views = formatViews(vd.optString("viewCount", "").toLongOrNull() ?: -1L),
+            )
+        }
+        if (log) logResolve("YouTube direct [$clientName]: no playable URLs")
+        return null
     }
 
     /**
