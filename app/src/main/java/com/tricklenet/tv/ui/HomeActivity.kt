@@ -1689,10 +1689,14 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.25)") {
-            Text("• 🛡️ Persistent HTTP 403 fix: stream URLs are verified before playback starts (tiny Range probe); if your network's IP is rejected, the app automatically switches to a verified fresh link from another YouTube client profile or a mirror.")
-            Text("• 🔁 Mid-stream 403 recovery now avoids bad server edges, refreshes only the broken track (video or audio), and retries up to 3 times without freezing the screen.")
-            Text("• ⬇️ Downloads also refresh an expired link on 403 and retry once.")
+        item { SectionCard("Fixed in this version (1.0.26)") {
+            Text("• 🛡️ Root-cause 403 fix: streams now resolve via YouTube's current non-PO-gated IOS_PRODUCER client (H.264/mp4a), whose signed URLs accept bounded and mid-file Range requests — instead of PO-token-gated ANDROID URLs that 403 after ~256 KB.")
+            Text("• 🔎 Pre-playback verification checks both the head and a mid-file 1 KB range, so a stream that would die a few seconds in is replaced before playback starts.")
+            Text("• 📦 Playback and Downloads use matching 256 KB Range chunks, matching User-Agent and manual redirect handling; 302 with no Location now triggers fresh-link recovery.")
+            Text("• 🛟 Recovery profiles include IOS_PRODUCER, VISIONOS, ANDROID and bounded mirrors; captions and video publish date are still preserved.")
+        } }
+        item { SectionCard("Fixed in 1.0.25") {
+            Text("• 🛡️ Stream URL verification before playback plus multi-client/mirror 403 recovery and mid-stream link refresh.")
             Text("• ⛶ Fullscreen fills the screen; real Download; video publish date/age + upload-time search filter; Help & Tips (from 1.0.24).")
         } }
         item { SectionCard("Fixed in 1.0.24") {

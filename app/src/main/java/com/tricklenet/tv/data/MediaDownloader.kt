@@ -28,14 +28,45 @@ object MediaDownloader {
         val cancelled: Boolean = false,
     )
 
-    private const val UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+    private class HttpFailure(val code: Int, val host: String) :
+        java.io.IOException("HTTP $code (host=$host)")
 
     private fun clientFor(base: OkHttpClient): OkHttpClient = base.newBuilder()
-        .followRedirects(true)
-        .followSslRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .callTimeout(0, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    /** Opens one bounded Range chunk, following googlevideo 302s manually (same as playback). */
+    private fun openChunk(client: OkHttpClient, initialUrl: String, rangeHdr: String): okhttp3.Response {
+        var cur = initialUrl
+        val seen = mutableSetOf<String>()
+        for (hop in 0..5) {
+            if (!seen.add(cur)) throw HttpFailure(-1, "?")
+            val req = Request.Builder().url(cur)
+                .header("User-Agent", STREAM_USER_AGENT)
+                .header("Accept-Encoding", "identity")
+                .header("Referer", "https://www.youtube.com/")
+                .header("Range", rangeHdr)
+                .get().build()
+            val resp = client.newCall(req).execute()
+            val code = resp.code
+            val host = resp.request.url.host
+            if (code in 300..399) {
+                val next = resp.header("Location")?.let { resolveLocationUrl(cur, it) }
+                resp.close()
+                if (next != null && hop < 5) { cur = next; continue }
+                throw HttpFailure(code, host)
+            }
+            if (code == 403 || code == 410 || !resp.isSuccessful) {
+                resp.close()
+                throw HttpFailure(code, host)
+            }
+            return resp
+        }
+        throw HttpFailure(-1, "?")
+    }
 
     private fun extFor(url: String, mimeHint: String = ""): String {
         val u = url.lowercase()
@@ -61,7 +92,10 @@ object MediaDownloader {
             .firstOrNull { it !in skip }
     }
 
-    /** Streams one URL to [dest], resuming with Range on transient failures and hopping rrN edges on 403. */
+    /**
+     * Streams one URL to [dest] in bounded 256 KB Range chunks (the same window playback uses),
+     * resuming on transient failures and hopping rrN edges on 403/410.
+     */
     private suspend fun fetchToFile(
         baseClient: OkHttpClient,
         url: String,
@@ -71,66 +105,74 @@ object MediaDownloader {
     ): Long = withContext(Dispatchers.IO) {
         val client = clientFor(baseClient)
         val tmp = File(dest.parentFile, dest.name + ".part")
+        val clen = Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
         var written = 0L
         var attempt = 0
         var currentUrl = url
         val triedEdges = mutableSetOf<String>()
         tmp.delete()
-        while (attempt < 6) {
-            attempt++
-            if (stop()) { tmp.delete(); throw CancelledException() }
-            val rb = Request.Builder().url(currentUrl)
-                .header("User-Agent", UA)
-                .header("Accept-Encoding", "identity")
-                .header("Referer", "https://www.youtube.com/")
-            if (written > 0) rb.header("Range", "bytes=$written-")
-            try {
-                client.newCall(rb.build()).execute().use { resp ->
-                    val code = resp.code
-                    if (code == 403 || code == 410) {
+        try {
+            var done = false
+            while (!done) {
+                if (stop()) throw CancelledException()
+                if (clen != null && written >= clen) break
+                val start = written
+                val end = if (clen != null) minOf(start + STREAM_CHUNK_BYTES - 1L, clen - 1L)
+                          else start + STREAM_CHUNK_BYTES - 1L
+                val rangeHdr = "bytes=$start-$end"
+                attempt++
+                try {
+                    openChunk(client, currentUrl, rangeHdr).use { resp ->
+                        val body = resp.body ?: throw java.io.IOException("Empty body")
+                        BufferedOutputStream(FileOutputStream(tmp, true), 64 * 1024).use { fos ->
+                            val buf = ByteArray(32 * 1024)
+                            val src = body.byteStream()
+                            while (true) {
+                                if (stop()) { fos.close(); throw CancelledException() }
+                                val n = src.read(buf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                fos.write(buf, 0, n)
+                                written += n
+                                onProgress(written)
+                            }
+                        }
+                        attempt = 0
+                        // 200 = server ignored Range and sent the whole file; 206 short chunk = EOF.
+                        done = resp.code == 200 || (written - start) < (end - start + 1L)
+                    }
+                } catch (e: CancelledException) {
+                    throw e
+                } catch (e: java.io.IOException) {
+                    val code = (e as? HttpFailure)?.code ?: -1
+                    val host = (e as? HttpFailure)?.host ?: "?"
+                    TvLog.add("DOWNLOAD", "attempt $attempt http=$code host=$host range=$rangeHdr: ${e.message?.take(80)}")
+                    if (code == 403 || code == 410 || code in 300..399 || code == -1) {
                         triedEdges += currentUrl
                         val alt = alternateEdge(currentUrl, triedEdges)
-                        TvLog.add("DOWNLOAD", "http=$code host=${resp.request.url.host} -> ${if (alt != null) "alt edge" else "giving up"}")
-                        if (alt != null) { currentUrl = alt; return@use }
-                        throw java.io.IOException("HTTP $code (stream link rejected - play the video first, then download)")
-                    }
-                    if (!resp.isSuccessful && code != 206) {
-                        throw java.io.IOException("HTTP $code")
-                    }
-                    val body = resp.body ?: throw java.io.IOException("Empty body")
-                    // Server ignored Range and restarted from 0: write from the start again.
-                    val append = written > 0 && code == 206
-                    if (written > 0 && !append) written = 0L
-                    BufferedOutputStream(FileOutputStream(tmp, append), 64 * 1024).use { fos ->
-                        val buf = ByteArray(32 * 1024)
-                        val src = body.byteStream()
-                        while (true) {
-                            if (stop()) { fos.close(); tmp.delete(); throw CancelledException() }
-                            val n = src.read(buf)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            fos.write(buf, 0, n)
-                            written += n
-                            onProgress(written)
+                        if (alt != null) {
+                            TvLog.add("DOWNLOAD", "403 -> alt edge ${Uri.parse(alt).host}")
+                            currentUrl = alt
+                            continue
                         }
                     }
-                    if (!tmp.renameTo(dest)) {
-                        tmp.copyTo(dest, overwrite = true)
+                    if (attempt >= 6) {
                         tmp.delete()
+                        throw java.io.IOException("HTTP $code (stream link rejected - play the video first, then download)")
                     }
-                    TvLog.add("DOWNLOAD", "ok bytes=$written file=${dest.name} attempts=$attempt")
-                    return@withContext written
+                    kotlinx.coroutines.delay(400L * attempt)
                 }
-            } catch (e: CancelledException) {
-                throw e
-            } catch (e: java.io.IOException) {
-                TvLog.add("DOWNLOAD", "attempt $attempt failed: ${e.javaClass.simpleName} ${e.message?.take(80)}")
-                if (attempt >= 6) { tmp.delete(); throw e }
-                kotlinx.coroutines.delay(600L * attempt)
             }
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            TvLog.add("DOWNLOAD", "ok bytes=$written file=${dest.name}")
+            return@withContext written
+        } catch (e: CancelledException) {
+            tmp.delete()
+            throw e
         }
-        tmp.delete()
-        throw java.io.IOException("Download failed after retries")
     }
 
     class CancelledException : java.io.IOException("Cancelled")

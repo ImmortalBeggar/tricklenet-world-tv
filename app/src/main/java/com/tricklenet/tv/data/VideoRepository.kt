@@ -32,6 +32,19 @@ import java.net.URLEncoder
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 
+/**
+ * Bounded Range window for probes, playback and downloads.
+ * YouTube's PO-token-gated Android URLs return 403 for large/open-ended or mid-file ranges;
+ * 256 KB bounded chunks stay inside the permitted window and keep seeks resumable.
+ */
+const val STREAM_CHUNK_BYTES: Long = 262_144L
+
+/** Matches the current logged-out IOS_PRODUCER Innertube client (H.264/mp4a, no PO token gate). */
+const val STREAM_USER_AGENT =
+    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+const val INNER_TUBE_CLIENT_VERSION = "20.10.38"
+
 
 /**
  * Media3 DataSource backed by the same OkHttpClient that resolves the stream.
@@ -39,7 +52,7 @@ import java.util.concurrent.TimeUnit
  * resolution and playback on the same IP/route and avoids HTTP 403.
  */
 
-private fun resolveLocationUrl(currentUrl: String, location: String): String? = try {
+internal fun resolveLocationUrl(currentUrl: String, location: String): String? = try {
     val base = Uri.parse(currentUrl)
     val ref = Uri.parse(location)
     val resolved = if (ref.isAbsolute) ref else {
@@ -84,11 +97,10 @@ class TricklenetOkHttpDataSource(
         var attempts = 0
         var redirects = 0
         val originUrl = initialUrl
-        while (attempts < 10) {
+        while (attempts < 12) {
             attempts++
             val clen = Regex("(?<=[?&])clen=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            // 4 MB per request: fewer requests (fewer 403 chances) while still resumable.
-            val maxChunk = 4L * 1024L * 1024L
+            val maxChunk = STREAM_CHUNK_BYTES
             val end = run {
                 val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
                     dataSpec.position + dataSpec.length - 1
@@ -102,7 +114,7 @@ class TricklenetOkHttpDataSource(
             TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${runCatching { Uri.parse(currentUrl).host }.getOrNull() ?: "?"} range=$rangeHdr")
 
             val rb = Request.Builder().url(currentUrl)
-            rb.header("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip")
+            rb.header("User-Agent", STREAM_USER_AGENT)
             rb.header("Accept-Encoding", "identity")
             extraHeaders.forEach { (k, v) -> rb.header(k, v) }
             dataSpec.httpRequestHeaders.forEach { (k, v) -> rb.header(k, v) }
@@ -112,13 +124,15 @@ class TricklenetOkHttpDataSource(
             call = newCall
             var resp: Response? = null
             try {
-                resp = newCall.execute()
-                val code = resp.code
-                val finalHost = resp.request.url.host
+                val r = newCall.execute()
+                resp = r
+                val code = r.code
+                val finalHost = r.request.url.host
                 lastHost = finalHost
+                lastCode = code
                 if (code in 300..399) {
-                    val loc = resp.header("Location")
-                    resp.close(); resp = null; response = null
+                    val loc = r.header("Location")
+                    r.close(); resp = null; response = null
                     val next = loc?.let { resolveLocationUrl(currentUrl, it) }
                     if (next != null && redirects < 5) {
                         redirects++
@@ -126,22 +140,19 @@ class TricklenetOkHttpDataSource(
                         currentUrl = next
                         continue
                     }
-                    lastCode = code
                     TvLog.add("PLAYER", "redirect $code with no usable Location")
-                    break
-                }
-                if (resp.isSuccessful) {
-                    val cr = resp.header("Content-Range")
-                    val bodyLen = resp.body?.contentLength() ?: -1L
+                } else if (r.isSuccessful) {
+                    val cr = r.header("Content-Range")
+                    val bodyLen = r.body?.contentLength() ?: -1L
                     // Server ignored Range and sent the whole file from byte 0: skip to requested position.
                     if (code == 200 && dataSpec.position > 0) {
-                        val body = resp.body ?: throw java.io.IOException("Empty stream body")
+                        val body = r.body ?: throw java.io.IOException("Empty stream body")
                         skipFully(body.source(), dataSpec.position)
                     }
-                    val body = resp.body ?: throw java.io.IOException("Empty stream body")
-                    response = resp
+                    val body = r.body ?: throw java.io.IOException("Empty stream body")
+                    response = r
                     source = body.source()
-                    uri = Uri.parse(resp.request.url.toString())
+                    uri = Uri.parse(r.request.url.toString())
                     val resultLen = when {
                         bodyLen >= 0 && code == 206 -> bodyLen
                         bodyLen >= 0 && code == 200 -> (bodyLen - dataSpec.position).coerceAtLeast(0)
@@ -150,42 +161,41 @@ class TricklenetOkHttpDataSource(
                     remaining = resultLen
                     TvLog.add("PLAYER", "opened http=$code host=$finalHost range=$cr bodyLen=$bodyLen remaining=$resultLen")
                     return resultLen
+                } else {
+                    val errBody = runCatching { r.body?.string()?.take(120) }.getOrNull().orEmpty().replace("\n", " ")
+                    TvLog.add("PLAYER", "http=$code host=$finalHost range=$rangeHdr body=${errBody.take(100)}")
+                    r.close(); resp = null; response = null
                 }
-                lastCode = code
-                val errBody = runCatching { resp.body?.string()?.take(120) }.getOrNull().orEmpty().replace("\n", " ")
-                TvLog.add("PLAYER", "http=$code host=$finalHost range=$rangeHdr body=${errBody.take(100)}")
-                resp.close(); resp = null; response = null
-                if (code == 403 || code == 410) {
+                if (code == 403 || code == 410 || code in 300..399) {
                     tried += currentUrl
                     badHosts += finalHost
-                    // Avoid a 403 storm: prefer a freshly re-resolved signed URL (mapped to this role).
-                    // rrN edge hopping often lands on blocked edges for this client, so prefer re-resolve.
-                    // Cache prevents parallel merged streams from re-resolving.
+                    redirects = 0
+                    // Prefer a freshly verified signed URL mapped to this role; rrN hopping alone
+                    // rarely helps when the signature itself is gated.
                     var next: String? = null
                     val refresh = refreshUrl
                     if (refresh != null && refreshes < 4) {
                         refreshes++
-                        try { Thread.sleep(if (refreshes == 1) 400L else 1000L) } catch (_: InterruptedException) {}
+                        try { Thread.sleep(if (refreshes == 1) 250L else 700L) } catch (_: InterruptedException) {}
                         val fresh = runCatching { refresh.invoke(currentUrl) }.getOrNull()
                         if (!fresh.isNullOrBlank() && fresh != currentUrl && fresh !in tried) {
                             val freshHost = runCatching { Uri.parse(fresh).host }.getOrNull()
                             if (freshHost == null || freshHost !in badHosts) {
                                 next = fresh
-                                TvLog.add("PLAYER", "403 -> re-resolved URL newHost=$freshHost")
+                                TvLog.add("PLAYER", "$code -> re-resolved URL newHost=$freshHost")
                             } else {
-                                TvLog.add("PLAYER", "403 -> re-resolved host also bad ($freshHost), will try alternate edge")
+                                TvLog.add("PLAYER", "$code -> re-resolved host also bad ($freshHost), will try alternate edge")
                             }
                         }
                     }
                     if (next == null) {
-                        // try a different rrN edge derived from the ORIGINAL URL (not a bad redirect target)
                         next = alternateEdgeUrls(originUrl).firstOrNull { u ->
                             u !in tried && (runCatching { Uri.parse(u).host }.getOrNull() !in badHosts)
                         }
                     }
                     if (next != null && next != currentUrl) {
                         currentUrl = next
-                        TvLog.add("PLAYER", "403 -> retrying host=${runCatching { Uri.parse(next).host }.getOrNull()}")
+                        TvLog.add("PLAYER", "$code -> retrying host=${runCatching { Uri.parse(next).host }.getOrNull()}")
                         try { Thread.sleep(200) } catch (_: InterruptedException) {}
                         continue
                     }
@@ -539,7 +549,7 @@ class VideoRepository(private val context: Context) {
     fun mediaDataSourceFactory(): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
         mediaClient,
         mapOf(
-            "User-Agent" to "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip",
+            "User-Agent" to STREAM_USER_AGENT,
             "Referer" to "https://www.youtube.com/"
         ),
         refreshUrl = { oldUrl -> refreshSignedUrl(oldUrl) }
@@ -567,13 +577,111 @@ class VideoRepository(private val context: Context) {
         badHostsForPlayback.clear()
     }
 
-    /** Innertube client profiles to try when a signed URL 403s (different signature/IP binding). */
-    private fun retryClients() = listOf(
-        Triple("ANDROID", innerTubeClientVersion, "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip"),
-        Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip"),
-        Triple("ANDROID", "19.44.38", "com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip"),
-        Triple("TVHTML5", "7.20250101.18.00", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"),
+    /**
+     * Innertube client profiles. IOS_PRODUCER is primary: it needs no PO token, serves H.264/mp4a
+     * (Android-friendly) and accepts arbitrary bounded Range requests. PO-token-gated ANDROID
+     * URLs 403 past the first ~256 KB, so they are only a last resort.
+     */
+    private data class InnertubeProfile(
+        val tag: String,
+        val clientName: String,
+        val clientVersion: String,
+        val userAgent: String,
+        val clientNumber: String,
+        val contextExtras: Map<String, String> = emptyMap(),
+        val requireVisitorData: Boolean = false,
     )
+
+    @Volatile private var cachedVisitorData: String? = null
+
+    private val iosProducerProfile = InnertubeProfile(
+        tag = "IOS_PRODUCER",
+        clientName = "IOS_PRODUCER",
+        clientVersion = "0.147.945",
+        userAgent = STREAM_USER_AGENT,
+        clientNumber = "92",
+        contextExtras = mapOf(
+            "deviceMake" to "Apple",
+            "deviceModel" to "iPhone16,2",
+            "osName" to "iPhone",
+            "osVersion" to "18.3.2.22D82",
+        ),
+    )
+
+    private val visionOsProfile = InnertubeProfile(
+        tag = "VISIONOS",
+        clientName = "VISIONOS",
+        clientVersion = "1.02",
+        userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        clientNumber = "101",
+        contextExtras = mapOf(
+            "deviceMake" to "Apple",
+            "deviceModel" to "RealityDevice17,1",
+            "osName" to "visionOS",
+            "osVersion" to "26.5.23O471",
+        ),
+        requireVisitorData = true,
+    )
+
+    private val androidProfile = InnertubeProfile(
+        tag = "ANDROID",
+        clientName = "ANDROID",
+        clientVersion = INNER_TUBE_CLIENT_VERSION,
+        userAgent = "com.google.android.youtube/$INNER_TUBE_CLIENT_VERSION (Linux; U; Android 11) gzip",
+        clientNumber = "3",
+        contextExtras = mapOf("androidSdkVersion" to "30"),
+    )
+
+    private fun recoveryProfiles(): List<InnertubeProfile> = listOf(
+        iosProducerProfile,
+        visionOsProfile,
+        androidProfile,
+        InnertubeProfile(
+            tag = "ANDROID_21", clientName = "ANDROID", clientVersion = "21.26.364",
+            userAgent = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            clientNumber = "3", contextExtras = mapOf("androidSdkVersion" to "30"),
+        ),
+        InnertubeProfile(
+            tag = "TV_SAMSUNG", clientName = "TVHTML5", clientVersion = "5.20260707",
+            userAgent = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            clientNumber = "7",
+            contextExtras = mapOf("deviceMake" to "Samsung", "deviceModel" to "UKS9800", "osName" to "Tizen", "osVersion" to "2.4.0"),
+            requireVisitorData = true,
+        ),
+    )
+
+    private fun profileContext(p: InnertubeProfile): JSONObject = JSONObject().apply {
+        put("client", JSONObject().apply {
+            put("clientName", p.clientName)
+            put("clientVersion", p.clientVersion)
+            put("hl", "en")
+            put("gl", "US")
+            p.contextExtras.forEach { (k, v) -> put(k, v) }
+        })
+    }
+
+    private fun profileHeaders(p: InnertubeProfile): Map<String, String> = buildMap {
+        put("Content-Type", "application/json; charset=utf-8")
+        put("User-Agent", p.userAgent)
+        put("X-YouTube-Client-Name", p.clientNumber)
+        put("X-YouTube-Client-Version", p.clientVersion)
+        put("Origin", "https://www.youtube.com")
+        if (p.requireVisitorData) {
+            if (cachedVisitorData == null) ensureVisitorData()
+            cachedVisitorData?.let { put("X-Goog-Visitor-Id", it) }
+        }
+    }
+
+    /** Visitor data required by browser-like clients (VISIONOS / TV_SAMSUNG). */
+    private fun ensureVisitorData() {
+        cachedVisitorData = try {
+            client.newCall(Request.Builder().url("https://www.youtube.com/")
+                .header("User-Agent", "Mozilla/5.0").get().build()).execute().use { r ->
+                val body = r.body?.string() ?: return@use null
+                Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(body)?.groupValues?.getOrNull(1)
+            }
+        } catch (_: Exception) { null }
+    }
 
     private data class CandidateUrls(
         val audio: List<String>,
@@ -677,8 +785,8 @@ class VideoRepository(private val context: Context) {
                 .distinct().filter { seen.add("v|$it") }
             if (audio.isNotEmpty() || video.isNotEmpty()) list += CandidateUrls(audio, video, p)
         }
-        for ((name, ver, ua) in retryClients()) {
-            add(fetchInnertubeStreams(videoId, name, ver, ua, log = false))
+        for (p in recoveryProfiles()) {
+            add(fetchInnertubeStreams(videoId, p, log = false))
         }
         // Last resort: mirrors sign/proxy URLs from their own egress IP, so they can work when
         // this device's IP is rejected by direct googlevideo URLs. Keep the list short for 2G.
@@ -688,46 +796,65 @@ class VideoRepository(private val context: Context) {
         return list
     }
 
-    /**
-     * Verifies a URL actually serves bytes (following googlevideo 302s manually) and returns the
-     * final URL that returned 2xx. This prevents handing ExoPlayer another URL that just 302s to
-     * a blocked edge and 403s.
-     */
-    private fun probePlayableUrl(url: String): String? {
+    /** Manual-redirect 1 KB range probe; returns the final URL that returned 2xx. */
+    private fun probeRange(url: String, rangeHdr: String, tag: String): String? {
         var cur = url
         val seen = mutableSetOf<String>()
         for (hop in 0..4) {
             if (!seen.add(cur)) return null
             val req = Request.Builder().url(cur)
-                .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
+                .header("User-Agent", STREAM_USER_AGENT)
                 .header("Referer", "https://www.youtube.com/")
                 .header("Accept-Encoding", "identity")
-                .header("Range", "bytes=0-1023")
+                .header("Range", rangeHdr)
                 .get().build()
             try {
                 probeClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val final = resp.request.url.toString()
-                        if (hop > 0) TvLog.add("PLAYER", "probe ok http=${resp.code} after $hop redirect(s) host=${resp.request.url.host}")
+                        if (hop > 0) TvLog.add("PLAYER", "$tag ok http=${resp.code} after $hop redirect(s) host=${resp.request.url.host}")
                         return final
                     }
                     if (resp.code in 300..399) {
-                        val loc = resp.header("Location") ?: return null
+                        val loc = resp.header("Location") ?: run {
+                            TvLog.add("PLAYER", "$tag redirect ${resp.code} with no usable Location")
+                            return null
+                        }
                         val next = resolveLocationUrl(cur, loc) ?: return null
-                        TvLog.add("PLAYER", "probe redirect ${resp.code} -> host=${runCatching { Uri.parse(next).host }.getOrNull()}")
+                        TvLog.add("PLAYER", "$tag redirect ${resp.code} -> host=${runCatching { Uri.parse(next).host }.getOrNull()}")
                         cur = next
                         continue
                     }
-                    TvLog.add("PLAYER", "probe http=${resp.code} host=${resp.request.url.host}")
+                    TvLog.add("PLAYER", "$tag http=${resp.code} host=${resp.request.url.host} range=$rangeHdr")
                     badHostsForPlayback += resp.request.url.host
                     return null
                 }
             } catch (e: Exception) {
-                TvLog.add("PLAYER", "probe ${e.javaClass.simpleName}: ${e.message?.take(60)}")
+                TvLog.add("PLAYER", "$tag ${e.javaClass.simpleName}: ${e.message?.take(60)}")
                 return null
             }
         }
         return null
+    }
+
+    /**
+     * Verifies the head AND a mid-file 1 KB range (following googlevideo 302s manually).
+     * PO-token-gated ANDROID URLs pass a head probe but 403 on mid-file ranges, which kills
+     * playback a few seconds in; checking both before starting ExoPlayer catches that early.
+     */
+    private fun probePlayableUrl(url: String): String? {
+        val final = probeRange(url, "bytes=0-1023", "PROBE") ?: return null
+        val clen = Regex("(?<=[?&])clen=(\\d+)").find(final)
+            ?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        if (clen != null && clen > 16_384L) {
+            val mid = clen / 2L
+            if (probeRange(final, "bytes=$mid-${mid + 1023}", "PROBE-mid") == null) {
+                TvLog.add("PLAYER", "PROBE: mid-file range rejected, URL cannot sustain playback")
+                return null
+            }
+        }
+        return final
     }
 
     /**
@@ -1284,12 +1411,18 @@ class VideoRepository(private val context: Context) {
 
     /** Resolve directly against YouTube's Innertube API (no third-party instances). */
     suspend fun fetchStreamsDirect(videoId: String): StreamInfo? = withContext(Dispatchers.IO) {
-        val info = fetchInnertubeStreams(videoId, "ANDROID", innerTubeClientVersion,
-            "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip", 30, log = true)
+        // IOS_PRODUCER is the primary signed-stream source: no GVS PO token required, H.264/mp4a,
+        // and its URLs accept arbitrary bounded/mid-file Range requests (~9 KB response).
+        var info = fetchInnertubeStreams(videoId, iosProducerProfile, log = true)
+            ?: fetchInnertubeStreams(videoId, visionOsProfile, log = true)
             ?: return@withContext null
-        // The ANDROID player response carries no publish date; the tiny WEB player call does
-        // (microformat.publishDate / uploadDate). Failure here must never block playback.
+        // Tiny WEB player call supplies publishDate / uploadDate (and visitor data for recovery).
         val dateInfo = fetchUploadDateWeb(videoId)
+        // IOS_PRODUCER returns no caption tracks; grab them from ANDROID only when captions are on.
+        if (info.captions.isEmpty() && runCatching { currentProfile() }.getOrNull()?.captions?.enabled == true) {
+            val capInfo = fetchInnertubeStreams(videoId, androidProfile, log = false)
+            if (capInfo != null && capInfo.captions.isNotEmpty()) info = info.copy(captions = capInfo.captions)
+        }
         info.copy(published = dateInfo.first, publishedAt = dateInfo.second)
     }
 
@@ -1299,30 +1432,18 @@ class VideoRepository(private val context: Context) {
      */
     private fun fetchInnertubeStreams(
         videoId: String,
-        clientName: String,
-        clientVersion: String,
-        userAgent: String,
-        sdkVersion: Int = 30,
+        profile: InnertubeProfile,
         log: Boolean = false
     ): StreamInfo? = try {
         val payload = JSONObject().apply {
-            put("context", JSONObject().apply {
-                put("client", JSONObject().apply {
-                    put("clientName", clientName)
-                    put("clientVersion", clientVersion)
-                    if (clientName == "ANDROID" || clientName == "ANDROID_VR") put("androidSdkVersion", sdkVersion)
-                    put("hl", "en")
-                    put("gl", "US")
-                })
-            })
+            put("context", profileContext(profile))
             put("videoId", videoId)
             put("contentCheckOk", true)
             put("racyCheckOk", true)
         }.toString()
         val req = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?key=$innerTubeKey")
-            .header("Content-Type", "application/json; charset=utf-8")
-            .header("User-Agent", userAgent)
+            .apply { profileHeaders(profile).forEach { (k, v) -> header(k, v) } }
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -1331,13 +1452,16 @@ class VideoRepository(private val context: Context) {
                 return@use null
             }
             val o = JSONObject(resp.body?.string() ?: return@use null)
+            o.optJSONObject("responseContext")?.optString("visitorData", "")?.let { vd ->
+                if (vd.isNotBlank()) cachedVisitorData = vd
+            }
             val play = o.optJSONObject("playabilityStatus")
             val status = play?.optString("status", "") ?: ""
             if (status != "OK") {
                 if (log) logResolve("YouTube direct: $status ${play?.optString("reason", "")?.take(60).orEmpty()}")
                 return@use null
             }
-            parseInnertubePlayer(o, clientName, log)
+            parseInnertubePlayer(o, profile.tag, log)
         }
     } catch (e: Exception) {
         if (log) logResolve("YouTube direct: ${e.javaClass.simpleName} ${e.message?.take(60).orEmpty()}")
@@ -1452,6 +1576,9 @@ class VideoRepository(private val context: Context) {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return Pair("", 0L)
                 val o = JSONObject(resp.body?.string() ?: return Pair("", 0L))
+                o.optJSONObject("responseContext")?.optString("visitorData", "")?.let { vd ->
+                    if (vd.isNotBlank()) cachedVisitorData = vd
+                }
                 val mf = o.optJSONObject("microformat")?.optJSONObject("playerMicroformatRenderer")
                 val iso = mf?.optString("publishDate", "")?.ifBlank { null }
                     ?: mf?.optString("uploadDate", "")?.ifBlank { null }

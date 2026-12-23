@@ -2,7 +2,7 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.25 debug features
+## Current v1.0.26 debug features
 - Direct Piped/Invidious search + playback (normal mode)
 - **Merged adaptive playback**: normal mode merges the best *video-only* + *audio-only* adaptive streams (so video no longer becomes “audio only” on real links)
 - 2G / Tricklenet presets (audio-only, captions, frame skipping, low resolution, speed)
@@ -18,6 +18,12 @@
 - 🩺 Doctor tab: last resolved URL, player state/buffer, stream probe, log export, Open in VLC, copy/open resolved URL
 - Update check opens the releases page only (no silent self-update)
 
+### Fixed in 1.0.26
+- **Root-cause 403 fix**: primary stream resolution switched from PO-token-gated ANDROID `20.10.38` (whose URLs return 403 past ~256 KB or on mid-file ranges) to logged-out `IOS_PRODUCER` `0.147.945` (client 92, H.264/mp4a, ~9 KB response), whose signed URLs accept arbitrary bounded and mid-file Range requests.
+- **Playback-aligned verification**: pre-playback probe checks both a head 1 KB range and a mid-file 1 KB range, so a stream that would 403 a few seconds in is replaced before ExoPlayer starts.
+- **Consistent 256 KB bounded Range chunks**, matching `User-Agent` and manual 302 handling in both playback and Downloads; a 302 with no usable `Location` now triggers fresh-link recovery instead of a dead end.
+- Recovery profiles cover `IOS_PRODUCER`, `VISIONOS`, `ANDROID` and bounded mirrors; captions (on demand from ANDROID) and WEB publish-date metadata are retained.
+
 ### Fixed in 1.0.25
 - **Persistent HTTP 403 playback fix**: signed stream URLs are now *verified* with a tiny Range probe (following googlevideo 302s manually) before playback starts; if the device's egress IP is rejected, the app switches to a verified fresh source instead of starting ExoPlayer on a broken URL.
 - Multi-client YouTube Innertube re-resolution (ANDROID / ANDROID_VR / older ANDROID / TVHTML5) plus a bounded Piped/Invidious mirror fallback when direct googlevideo URLs 403.
@@ -32,7 +38,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.25.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.26.apk`
 
 ## Build
 ```bash
