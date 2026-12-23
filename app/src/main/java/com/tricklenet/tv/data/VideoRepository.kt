@@ -53,16 +53,21 @@ class TricklenetOkHttpDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         close()
-        var currentUrl = dataSpec.uri.toString()
+        val initialUrl = dataSpec.uri.toString()
+        var currentUrl = initialUrl
         uri = dataSpec.uri
         remaining = dataSpec.length
         var lastCode = -1
         var lastHost = runCatching { dataSpec.uri.host }.getOrNull() ?: "?"
         var refreshed = false
-        val initialUrl = currentUrl
-        while (true) {
+        val tried = mutableSetOf<String>()
+        var attempts = 0
+        while (attempts < 8) {
+            attempts++
             val clen = Regex("(?<=[?&])clen=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            val maxChunk = 128L * 1024L
+            // Stream up to 4 MB per request: far fewer separate HTTP requests (and far fewer chances to
+            // hit a rate-limited 403) than 128 KB chunks, while still resuming at a seek position.
+            val maxChunk = 4L * 1024L * 1024L
             val end = run {
                 val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
                     dataSpec.position + dataSpec.length - 1
@@ -117,13 +122,25 @@ class TricklenetOkHttpDataSource(
                 resp.close()
                 resp = null
                 response = null
-                if (code == 403 && !refreshed) {
-                    refreshed = true
-                    val refresh = refreshUrl
-                    val fresh = if (refresh != null) runCatching { refresh.invoke(currentUrl) }.getOrNull() else null
-                    if (!fresh.isNullOrBlank() && fresh != currentUrl && fresh != initialUrl) {
-                        TvLog.add("PLAYER", "403 -> re-resolved URL newHost=${runCatching { Uri.parse(fresh).host }.getOrNull()}")
-                        currentUrl = fresh
+                if (code == 403 || code == 410) {
+                    tried += currentUrl
+                    // 1) Same signed URL on a different edge host: swapping the rrN--- prefix makes
+                    //    googlevideo 302 to a different live edge (the query/signature stays valid).
+                    var next: String? = alternateEdgeUrls(currentUrl).firstOrNull { it !in tried }
+                    // 2) Still blocked: re-resolve the video for a freshly signed URL.
+                    if (next == null && !refreshed) {
+                        refreshed = true
+                        val refresh = refreshUrl
+                        val fresh = if (refresh != null) runCatching { refresh.invoke(currentUrl) }.getOrNull() else null
+                        if (!fresh.isNullOrBlank() && fresh !in tried) {
+                            next = fresh
+                            TvLog.add("PLAYER", "403 -> re-resolved URL newHost=${runCatching { Uri.parse(fresh).host }.getOrNull()}")
+                        }
+                    }
+                    if (next != null) {
+                        currentUrl = next
+                        TvLog.add("PLAYER", "403 -> retrying host=${runCatching { Uri.parse(next).host }.getOrNull()}")
+                        try { Thread.sleep(250) } catch (_: InterruptedException) {}
                         continue
                     }
                 }
@@ -136,6 +153,15 @@ class TricklenetOkHttpDataSource(
             }
         }
         throw java.io.IOException("HTTP $lastCode while opening stream (host=$lastHost)")
+    }
+
+    /** rr3---sn-xxxx.googlevideo.com -> the same signed URL on rr1/rr2/rr3 (302 to another live edge). */
+    private fun alternateEdgeUrls(url: String): List<String> {
+        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return emptyList()
+        val m = Regex("^rr(\\d+)(---.+)$").find(host) ?: return emptyList()
+        val cur = m.groupValues[1]
+        val rest = m.groupValues[2]
+        return listOf("1", "2", "3", "4").filter { it != cur }.map { n -> url.replaceFirst("://$host", "://rr$n$rest") }
     }
 
     private fun skipFully(source: BufferedSource, count: Long) {
@@ -252,6 +278,16 @@ enum class SearchMode(val label: String, val hint: String) {
     URL("URL", "Paste YouTube/Video URL or ID"),
 }
 
+/** YouTube upload-date filter for search (useful to screen old vs. fresh news/clips). */
+enum class AgeFilter(val label: String, val params: String?) {
+    ANY("Any time", null),
+    HOUR("Past hour", "EgIIAQ=="),
+    TODAY("Today", "EgIIAg=="),
+    WEEK("This week", "EgIIAw=="),
+    MONTH("This month", "EgIIBA=="),
+    YEAR("This year", "EgIIBQ=="),
+}
+
 enum class PlaybackMode(val label: String, val desc: String) {
     DIRECT("Direct", "Play from YouTube/other video service directly to phone"),
     GSHELL_WIZARD("gshell route", "Route through your gshell/tnet node (compressed relay)"),
@@ -349,7 +385,74 @@ data class VideoItem(
     val thumbnailUrl: String?,
     val url: String, // /watch?v=...
     val views: String = "",
+    /** Human "how old" text as reported by the source, e.g. "2 days ago", "Oct 24, 2009", or a parsed ISO date. */
+    val published: String = "",
+    /** Epoch millis of publication/upload when known (0 = unknown). Lets us sort newest-first and filter by age. */
+    val publishedAt: Long = 0L,
 )
+
+/** Helpers for turning YouTube-style relative/absolute dates into an age and epoch millis. */
+object VideoAge {
+    private val unitMs: Map<String, Long> = mapOf(
+        "second" to 1_000L, "sec" to 1_000L, "minute" to 60_000L, "min" to 60_000L,
+        "hour" to 3_600_000L, "day" to 86_400_000L, "week" to 7 * 86_400_000L,
+        "month" to 30 * 86_400_000L, "year" to 365 * 86_400_000L,
+    )
+
+    /** Parses "22 hours ago", "Streamed 2 days ago", "1 day ago", "Oct 24, 2009" etc. into epoch millis. Returns 0 if unknown. */
+    fun parseToMillis(text: String, now: Long = System.currentTimeMillis()): Long {
+        val t = text.trim().lowercase()
+        if (t.isBlank()) return 0L
+        Regex("(\\d+)\\s*(second|sec|minute|min|hour|day|week|month|year)s?\\s+ago").find(t)?.let { m ->
+            val n = m.groupValues[1].toLongOrNull() ?: return@let
+            val unit = unitMs[m.groupValues[2]] ?: return@let
+            return now - n * unit
+        }
+        val formats = listOf("MMM d, yyyy", "MMM dd, yyyy", "d MMM yyyy", "dd MMM yyyy")
+        for (f in formats) {
+            try {
+                val d = java.text.SimpleDateFormat(f, java.util.Locale.US).apply { isLenient = true }.parse(text.trim())
+                if (d != null) return d.time
+            } catch (_: Exception) {}
+        }
+        // ISO-8601 (2026-12-22T15:15:24-08:00)
+        runCatching {
+            return java.time.OffsetDateTime.parse(text.trim()).toInstant().toEpochMilli()
+        }
+        runCatching {
+            return java.time.Instant.parse(text.trim()).toEpochMilli()
+        }
+        return 0L
+    }
+
+    /** Short human age ("3 h ago", "2 d ago", "3 mo ago", "5 y ago") from epoch millis. */
+    fun shortAge(publishedAt: Long, now: Long = System.currentTimeMillis()): String {
+        if (publishedAt <= 0L) return ""
+        val diff = (now - publishedAt).coerceAtLeast(0L)
+        val mins = diff / 60_000L
+        val hours = diff / 3_600_000L
+        val days = diff / 86_400_000L
+        return when {
+            mins < 1 -> "just now"
+            mins < 60 -> "$mins min ago"
+            hours < 24 -> "$hours h ago"
+            days < 14 -> "$days d ago"
+            days < 60 -> "${days / 7} wk ago"
+            days < 365 -> "${days / 30} mo ago"
+            else -> "${days / 365} y ago"
+        }
+    }
+
+    /** Combined label: relative age when known, otherwise the raw source text. */
+    fun label(published: String, publishedAt: Long, now: Long = System.currentTimeMillis()): String {
+        val age = shortAge(publishedAt, now)
+        return when {
+            age.isNotBlank() && published.isNotBlank() && age != published -> "$age • $published"
+            age.isNotBlank() -> age
+            else -> published
+        }
+    }
+}
 
 data class MediaVariant(val url: String, val height: Int, val bitrate: Int, val mime: String = "")
 
@@ -367,6 +470,12 @@ data class StreamInfo(
     val adaptiveAudio: List<MediaVariant> = emptyList(),
     val progressiveHeight: Int = 0,
     val progressiveBitrate: Int = 0,
+    /** Raw date text ("22 hours ago", "Oct 24, 2009") when the source provided one. */
+    val published: String = "",
+    /** Publication/upload time in epoch millis (0 = unknown). */
+    val publishedAt: Long = 0L,
+    val uploader: String = "",
+    val views: String = "",
 )
 
 /**
@@ -430,9 +539,8 @@ class VideoRepository(private val context: Context) {
     /** Called from the player thread on HTTP 403. Re-resolves the video and returns a fresh URL for the same role. */
     private fun refreshSignedUrl(oldUrl: String): String? {
         val id = currentVideoId ?: return null
-        val now = System.currentTimeMillis()
-        if (now - lastRefreshAt < 8000L) return null
-        lastRefreshAt = now
+        // No throttle: on a throttled 2G link the 8 s window used to return null right when the
+        // DataSource needed the fresh URL, turning a recoverable 403 into a fatal playback stop.
         return try {
             val fresh = kotlinx.coroutines.runBlocking { fetchStreamsDirect(id) } ?: return null
             val profile = activeProfile ?: normalProfile
@@ -473,10 +581,14 @@ class VideoRepository(private val context: Context) {
         .build()
 
     // Media playback client: same pinned IPv4 client (follows googlevideo redirects, which are
-    // normal and signed). 403s are recovered by the DataSource re-resolving a fresh URL.
-    private val mediaClient = client.newBuilder()
+    // normal and signed). 403s are recovered by the DataSource re-resolving a fresh URL or by
+    // switching the rrN edge prefix. callTimeout is disabled here: a throttled 2G media read must
+    // never be killed mid-body by a wall-clock cap (connect/read timeouts still bound stalls).
+    val mediaClient: OkHttpClient = client.newBuilder()
         .followRedirects(true)
         .followSslRedirects(true)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
     // YouTube's own player/search API - avoids unreliable public Piped/Invidious mirrors.
@@ -622,6 +734,8 @@ class VideoRepository(private val context: Context) {
                 thumbnailUrl = o.optString("thumbnailUrl").ifBlank { null },
                 url = o.optString("url"),
                 views = o.optString("views"),
+                published = o.optString("published"),
+                publishedAt = o.optLong("publishedAt"),
             )
         }
     } catch (_: Exception) { emptyList() }
@@ -645,6 +759,7 @@ class VideoRepository(private val context: Context) {
                 put("id", v.id); put("title", v.title); put("uploader", v.uploader)
                 put("duration", v.duration); put("thumbnailUrl", v.thumbnailUrl ?: "")
                 put("url", v.url); put("views", v.views)
+                put("published", v.published); put("publishedAt", v.publishedAt)
             })
         }
         context.videoDataStore.edit { it[key] = arr.toString() }
@@ -688,7 +803,7 @@ class VideoRepository(private val context: Context) {
         return null
     }
 
-    suspend fun search(query: String, mode: SearchMode): List<VideoItem> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, mode: SearchMode, age: AgeFilter = AgeFilter.ANY): List<VideoItem> = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isBlank()) return@withContext emptyList()
         if (mode == SearchMode.URL) {
@@ -696,7 +811,8 @@ class VideoRepository(private val context: Context) {
             if (id != null) {
                 val info = fetchStreams(id)
                 return@withContext listOf(
-                    VideoItem(id, info?.title ?: "Video $id", "", "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id")
+                    VideoItem(id, info?.title ?: "Video $id", info?.uploader ?: "", "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id",
+                        views = info?.views ?: "", published = info?.published ?: "", publishedAt = info?.publishedAt ?: 0L)
                 )
             }
             // non-youtube direct URL: return as a direct playable item
@@ -709,6 +825,10 @@ class VideoRepository(private val context: Context) {
             SearchMode.CHANNEL -> "$q channel"
             else -> q
         }
+
+        // YouTube's own search first: supports the upload-date filter and returns "publishedTimeText".
+        val directResults = searchDirect(q, age)
+        if (directResults.isNotEmpty()) return@withContext directResults
 
         // Try Piped instances
         for (base in pipedInstances) {
@@ -728,6 +848,7 @@ class VideoRepository(private val context: Context) {
                         val id = extractVideoId("https://youtube.com$videoUrl") ?: videoUrl.substringAfter("v=").substringBefore("&")
                         val thumb = o.optString("thumbnail").ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
                         val durSec = o.optInt("duration", -1)
+                        val uploadedText = o.optString("uploaded", "").ifBlank { o.optString("uploadedDate", "") }
                         out.add(
                             VideoItem(
                                 id = id,
@@ -737,6 +858,8 @@ class VideoRepository(private val context: Context) {
                                 thumbnailUrl = thumb,
                                 url = if (videoUrl.startsWith("/")) videoUrl else "/watch?v=$id",
                                 views = formatViews(o.optLong("views", -1)),
+                                published = uploadedText,
+                                publishedAt = VideoAge.parseToMillis(uploadedText),
                             )
                         )
                         if (out.size >= 25) break
@@ -759,6 +882,8 @@ class VideoRepository(private val context: Context) {
                         val o = arr.optJSONObject(i) ?: continue
                         val id = o.optString("videoId")
                         if (id.isBlank()) continue
+                        val pubSec = o.optLong("published", 0L)
+                        val pubText = o.optString("publishedText", "")
                         out.add(
                             VideoItem(
                                 id = id,
@@ -768,6 +893,8 @@ class VideoRepository(private val context: Context) {
                                 thumbnailUrl = "https://i.ytimg.com/vi/$id/hqdefault.jpg",
                                 url = "/watch?v=$id",
                                 views = formatViews(o.optLong("viewCount", -1)),
+                                published = pubText,
+                                publishedAt = if (pubSec > 0) pubSec * 1000L else VideoAge.parseToMillis(pubText),
                             )
                         )
                         if (out.size >= 25) break
@@ -776,13 +903,13 @@ class VideoRepository(private val context: Context) {
                 }
             } catch (_: Exception) { /* try next */ }
         }
-        val directResults = searchDirect(q)
-        if (directResults.isNotEmpty()) return@withContext directResults
+        val fallbackResults = searchDirect(q, age)
+        if (fallbackResults.isNotEmpty()) return@withContext fallbackResults
         emptyList()
     }
 
     /** Search YouTube directly; used when public Piped/Invidious mirrors are unreachable. */
-    suspend fun searchDirect(query: String): List<VideoItem> = withContext(Dispatchers.IO) {
+    suspend fun searchDirect(query: String, age: AgeFilter = AgeFilter.ANY): List<VideoItem> = withContext(Dispatchers.IO) {
         try {
             val payload = JSONObject().apply {
                 put("context", JSONObject().apply {
@@ -795,6 +922,7 @@ class VideoRepository(private val context: Context) {
                     })
                 })
                 put("query", query)
+                age.params?.let { put("params", it) }
             }.toString()
             val req = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/search?key=$innerTubeKey")
@@ -830,7 +958,12 @@ class VideoRepository(private val context: Context) {
                         val dur = v.optJSONObject("lengthText")?.optString("simpleText", "")
                             ?: v.optJSONObject("lengthSeconds")?.optString("simpleText", "") ?: ""
                         val views = v.optJSONObject("viewCountText")?.optString("simpleText", "") ?: ""
-                        out.add(VideoItem(id, title, uploader ?: "", dur ?: "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id", views))
+                        val pt = v.optJSONObject("publishedTimeText")
+                        val published = pt?.optString("simpleText", "")?.ifBlank { null }
+                            ?: pt?.optJSONArray("runs")?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }?.ifBlank { null }
+                            ?: v.optString("publishedTimeText", "")
+                        out.add(VideoItem(id, title, uploader ?: "", dur ?: "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id", views,
+                            published = published, publishedAt = VideoAge.parseToMillis(published)))
                         if (out.size >= 25) return@withContext out
                     }
                 }
@@ -937,6 +1070,9 @@ class VideoRepository(private val context: Context) {
                 }
                 if (videoUrl != null || videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
                     logResolve("YouTube direct OK (prog=${videoUrl != null} v=${videoVariants.size} a=${audioVariants.size})")
+                    // The ANDROID player response carries no publish date; the tiny WEB player call does
+                    // (microformat.publishDate / uploadDate). Failure here must never block playback.
+                    val dateInfo = fetchUploadDateWeb(videoId)
                     return@withContext StreamInfo(
                         videoUrl = videoUrl,
                         audioUrl = audioVariants.minByOrNull { it.bitrate }?.url,
@@ -948,6 +1084,10 @@ class VideoRepository(private val context: Context) {
                         adaptiveAudio = audioVariants,
                         progressiveHeight = progressiveHeight,
                         progressiveBitrate = progressiveBitrate,
+                        published = dateInfo.first,
+                        publishedAt = dateInfo.second,
+                        uploader = vd.optString("author", ""),
+                        views = formatViews(vd.optString("viewCount", "").toLongOrNull() ?: -1L),
                     )
                 }
                 logResolve("YouTube direct: no playable URLs")
@@ -956,6 +1096,52 @@ class VideoRepository(private val context: Context) {
             logResolve("YouTube direct: ${e.javaClass.simpleName} ${e.message?.take(60).orEmpty()}")
         }
         null
+    }
+
+    /**
+     * Publish/upload date from YouTube's WEB player response. The WEB client is "UNPLAYABLE" for
+     * streaming but still returns microformat.publishDate (ISO-8601) in a ~5 KB gzipped body.
+     * Returns (rawDateText, epochMillis); ("", 0) when unavailable.
+     */
+    private fun fetchUploadDateWeb(videoId: String): Pair<String, Long> {
+        return try {
+            val payload = JSONObject().apply {
+                put("context", JSONObject().apply {
+                    put("client", JSONObject().apply {
+                        put("clientName", "WEB")
+                        put("clientVersion", "2.20240726.00.00")
+                        put("hl", "en")
+                        put("gl", "US")
+                    })
+                })
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }.toString()
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?key=$innerTubeKey")
+                .header("Content-Type", "application/json; charset=utf-8")
+                .post(payload.toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return Pair("", 0L)
+                val o = JSONObject(resp.body?.string() ?: return Pair("", 0L))
+                val mf = o.optJSONObject("microformat")?.optJSONObject("playerMicroformatRenderer")
+                val iso = mf?.optString("publishDate", "")?.ifBlank { null }
+                    ?: mf?.optString("uploadDate", "")?.ifBlank { null }
+                    ?: ""
+                if (iso.isBlank()) return Pair("", 0L)
+                val ms = VideoAge.parseToMillis(iso)
+                val pretty = runCatching {
+                    java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US).format(java.util.Date(ms))
+                }.getOrNull().orEmpty()
+                logResolve("uploadDate=$pretty")
+                Pair(pretty.ifBlank { iso }, ms)
+            }
+        } catch (e: Exception) {
+            TvLog.add("RESOLVE", "uploadDate lookup failed: ${e.javaClass.simpleName}")
+            Pair("", 0L)
+        }
     }
 
     suspend fun fetchStreams(videoId: String): StreamInfo? = withContext(Dispatchers.IO) {
@@ -1210,6 +1396,11 @@ class VideoRepository(private val context: Context) {
         val transcript: String = "",
         val hasVideo: Boolean = false,
         val hasAudio: Boolean = false,
+        val uploader: String = "",
+        val views: String = "",
+        val lengthSeconds: Int = 0,
+        val published: String = "",
+        val publishedAt: Long = 0L,
     )
 
     suspend fun fetchVideoInfoOnly(videoIdOrUrl: String): VideoInfoText? = withContext(Dispatchers.IO) {
@@ -1247,7 +1438,15 @@ class VideoRepository(private val context: Context) {
                     val sd = o.optJSONObject("streamingData") ?: JSONObject()
                     val hasVideo = (sd.optJSONArray("formats")?.length() ?: 0) > 0 || (sd.optJSONArray("adaptiveFormats")?.length() ?: 0) > 0
                     val hasAudio = hasVideo
-                    return@withContext VideoInfoText(title, desc, captions, hasVideo = hasVideo, hasAudio = hasAudio)
+                    val dateInfo = fetchUploadDateWeb(videoId)
+                    return@withContext VideoInfoText(
+                        title, desc, captions, hasVideo = hasVideo, hasAudio = hasAudio,
+                        uploader = details.optString("author", ""),
+                        views = formatViews(details.optString("viewCount", "").toLongOrNull() ?: -1L),
+                        lengthSeconds = details.optString("lengthSeconds", "0").toIntOrNull() ?: 0,
+                        published = dateInfo.first,
+                        publishedAt = dateInfo.second,
+                    )
                 }
             }
         } catch (e: Exception) {
@@ -1267,7 +1466,15 @@ class VideoRepository(private val context: Context) {
                         val s = subs.optJSONObject(i) ?: continue
                         captions.add(CaptionTrack(s.optString("code"), s.optString("name", s.optString("code")), s.optString("url")))
                     }
-                    return@withContext VideoInfoText(title, desc, captions, hasVideo = true, hasAudio = true)
+                    val pubText = o.optString("uploadDate", "").ifBlank { o.optString("publishedText", "") }
+                    return@withContext VideoInfoText(
+                        title, desc, captions, hasVideo = true, hasAudio = true,
+                        uploader = o.optString("uploader", ""),
+                        views = formatViews(o.optLong("views", -1L)),
+                        lengthSeconds = o.optInt("duration", 0),
+                        published = pubText,
+                        publishedAt = o.optLong("uploadDateTimestamp", 0L) * 1000L + VideoAge.parseToMillis(pubText),
+                    )
                 }
             } catch (_: Exception) {}
         }

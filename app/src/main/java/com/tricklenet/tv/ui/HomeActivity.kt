@@ -64,6 +64,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tricklenet.tv.data.*
 import com.tricklenet.tv.companion.*
@@ -71,7 +72,7 @@ import com.tricklenet.tv.service.CompanionService
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), ABOUT("About") }
+private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
 
 private const val TV_NOTIF_CHANNEL = "tv_playback"
 private const val TV_NOTIF_ID = 2201
@@ -236,6 +237,10 @@ class HomeActivity : ComponentActivity() {
             var infoText by remember { mutableStateOf<VideoRepository.VideoInfoText?>(null) }
             var transcriptText by remember { mutableStateOf("") }
             var transcriptLoading by remember { mutableStateOf(false) }
+            var lastPlayable by remember { mutableStateOf<PlayableSource?>(null) }
+            var downloadBusy by remember { mutableStateOf(false) }
+            var downloadProgress by remember { mutableStateOf("") }
+            var searchAge by remember { mutableStateOf(AgeFilter.ANY) }
 
             fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
 
@@ -289,6 +294,7 @@ class HomeActivity : ComponentActivity() {
                             val uri = CompanionWire.streamUri(cHost, cPort, cSecret, cTier, id)
                             lastResolvedUrl = uri
                             lastResolvedHost = "companion:$cHost:$cPort"
+                            lastPlayable = null
                             streamTitle = item.title.ifBlank { "Video $id" }
                             streamDesc = ""
                             captionTracks = emptyList(); selectedCaption = null
@@ -335,20 +341,35 @@ class HomeActivity : ComponentActivity() {
                         val finalUrl = finalPlayable.primaryUrl ?: picked
                         lastResolvedUrl = finalUrl
                         lastResolvedHost = runCatching { Uri.parse(finalUrl).host ?: "" }.getOrDefault("")
+                        lastPlayable = finalPlayable
                         TvLog.add("PLAY", "resolve playable label=${finalPlayable.label} merged=${finalPlayable.isMerged} audioOnly=${finalPlayable.audioOnly} audio=${finalPlayable.audioUrl != null}")
                         streamTitle = info.title.ifBlank { item.title }
                         streamDesc = info.description.take(1200)
                         captionTracks = info.captions
                         selectedCaption = null
                         isFavorite = repo.isFavorite(item.id)
-                        infoText = VideoRepository.VideoInfoText(info.title, info.description, info.captions,
+                        infoText = VideoRepository.VideoInfoText(
+                            info.title, info.description, info.captions,
                             hasVideo = info.videoUrl != null || info.adaptiveVideo.isNotEmpty(),
-                            hasAudio = info.audioUrl != null || info.adaptiveAudio.isNotEmpty())
+                            hasAudio = info.audioUrl != null || info.adaptiveAudio.isNotEmpty(),
+                            uploader = info.uploader,
+                            views = info.views,
+                            published = info.published,
+                            publishedAt = info.publishedAt,
+                        )
+                        // Enrich the "Now Playing" row with the freshly resolved date/uploader when the
+                        // list item did not already carry them (e.g. played from favourites/history).
+                        nowPlaying = item.copy(
+                            uploader = item.uploader.ifBlank { info.uploader },
+                            views = item.views.ifBlank { info.views },
+                            published = item.published.ifBlank { info.published },
+                            publishedAt = if (item.publishedAt > 0L) item.publishedAt else info.publishedAt,
+                        )
                         transcriptText = ""
                         nowTitle = streamTitle
                         nowDetail = if (finalPlayable.audioOnly) "Audio only • ${info.title.take(40)}" else "Video • ${finalPlayable.label}"
                         playResolved(repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id, finalPlayable, profile)
-                        repo.addRecent(item.copy(title = streamTitle))
+                        repo.addRecent(nowPlaying ?: item.copy(title = streamTitle))
                         status = "Playing: $streamTitle (${if (finalPlayable.audioOnly) "audio" else finalPlayable.label.ifBlank { "video" }})"
                         updatePlaybackNotification(true)
                     } catch (e: Exception) {
@@ -451,16 +472,49 @@ class HomeActivity : ComponentActivity() {
                     loading = true
                     status = "Searching..."
                     try {
-                        val r = repo.search(qq, searchMode)
+                        val r = repo.search(qq, searchMode, searchAge)
                         results = r
                         repo.addSearchHistory(qq, searchMode)
-                        status = if (r.isEmpty()) "No results. Try another query or mode." else "Found ${r.size} results."
+                        status = if (r.isEmpty()) "No results. Try another query or mode." else "Found ${r.size} results${if (searchAge != AgeFilter.ANY) " (${searchAge.label})" else ""}."
                         if (r.isEmpty()) toast(status)
                     } catch (e: Exception) {
                         status = "Search failed: ${e.message}"
                         toast(status)
                     } finally {
                         loading = false
+                    }
+                }
+            }
+
+            fun startDownload() {
+                val plan = lastPlayable ?: run { toast("Play a video first, then download the same stream."); return }
+                val item = nowPlaying ?: run { toast("Play a video first, then download."); return }
+                if (downloadBusy) { toast("Download already running…"); return }
+                val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                scope.launch {
+                    downloadBusy = true
+                    downloadProgress = "⬇️ Starting download…"
+                    status = downloadProgress
+                    val res = MediaDownloader.download(
+                        baseClient = repo.mediaClient,
+                        repo = lib,
+                        videoId = id,
+                        title = streamTitle.ifBlank { item.title },
+                        uploader = item.uploader,
+                        playable = plan,
+                        tierLabel = if (plan.audioOnly) "audio" else plan.label.ifBlank { "video" },
+                        onProgress = { bytes ->
+                            downloadProgress = "⬇️ Downloaded ${formatBytes(bytes)}…"
+                            status = downloadProgress
+                        },
+                    )
+                    downloadBusy = false
+                    if (res.ok) {
+                        val msg = "✅ Saved to Library • ${formatBytes(res.bytes)}"
+                        status = msg; downloadProgress = msg; toast(msg)
+                    } else {
+                        val msg = if (res.cancelled) "Download cancelled" else "Download failed: ${res.error.take(120)}"
+                        status = msg; downloadProgress = ""; toast(msg)
                     }
                 }
             }
@@ -473,7 +527,10 @@ class HomeActivity : ComponentActivity() {
                 onBackground = Color(0xFFE6EDF7),
                 onSurface = Color(0xFFE6EDF7),
             )) {
-                Scaffold(
+              Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1220))) {
+                val isFs = isFullscreenState.value
+                BackHandler(enabled = isFs) { setFullscreen(false) }
+                if (!isFs) Scaffold(
                     topBar = {
                         TopAppBar(
                             title = {
@@ -483,6 +540,7 @@ class HomeActivity : ComponentActivity() {
                                 }
                             },
                             actions = {
+                                IconButton(onClick = { tab = Tab.HELP }) { Text("💡", fontSize = 18.sp) }
                                 IconButton(onClick = { tab = Tab.DOCTOR }) { Text("🩺", fontSize = 18.sp) }
                                 IconButton(onClick = { tab = Tab.ABOUT }) { Text("ℹ️", fontSize = 18.sp) }
                             },
@@ -593,6 +651,9 @@ class HomeActivity : ComponentActivity() {
                                     val url = "https://m.youtube.com${if (item.url.startsWith("/")) item.url else "/watch?v=${item.id}"}"
                                     ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                 },
+                                downloadBusy = downloadBusy,
+                                downloadProgress = downloadProgress,
+                                onDownload = { startDownload() },
                                 recents = recents,
                                 onPlay = { playItem(it) }
                             )
@@ -601,6 +662,8 @@ class HomeActivity : ComponentActivity() {
                                 onQuery = { query = it },
                                 searchMode = searchMode,
                                 onMode = { searchMode = it },
+                                searchAge = searchAge,
+                                onAge = { searchAge = it },
                                 onSearch = { doSearch() },
                                 onWebSearch = { doWebSearch() },
                                 results = results,
@@ -612,16 +675,22 @@ class HomeActivity : ComponentActivity() {
                             Tab.LIBRARY -> LibraryTab(
                                 items = libraryItems,
                                 watched = watchedItems,
-                                onPlayFile = { file ->
+                                onPlayFile = { file, audioFile ->
                                     scope.launch {
-                                        val uriStr = Uri.fromFile(java.io.File(file)).toString()
-                                        lastResolvedUrl = uriStr
+                                        val videoUri = Uri.fromFile(java.io.File(file)).toString()
+                                        lastResolvedUrl = videoUri
                                         lastResolvedHost = "local"
+                                        lastPlayable = null
                                         streamTitle = java.io.File(file).name
                                         nowTitle = streamTitle
                                         nowDetail = "Offline download • Tricklenet TV"
                                         playbackFailed = false
-                                        exo.setMediaItem(MediaItem.fromUri(uriStr))
+                                        val src: MediaSource = if (audioFile.isNotBlank() && java.io.File(audioFile).exists()) {
+                                            MergingMediaSource(buildSource(videoUri), buildSource(Uri.fromFile(java.io.File(audioFile)).toString()))
+                                        } else {
+                                            buildSource(videoUri)
+                                        }
+                                        exo.setMediaSource(src)
                                         exo.prepare()
                                         exo.playWhenReady = true
                                         showPlayer = true
@@ -708,9 +777,45 @@ class HomeActivity : ComponentActivity() {
                                 },
                             )
                             Tab.ABOUT -> AboutTab()
+                            Tab.HELP -> HelpTab()
                         }
                     }
                 }
+                // True fullscreen: drawn at the Activity root, outside the Scaffold padding/bars,
+                // so the video really fills the whole display. Video is stretched with RESIZE_MODE_FILL.
+                if (isFs) {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                        AndroidView(
+                            factory = { c ->
+                                PlayerView(c).apply {
+                                    this.player = exo
+                                    useController = true
+                                    keepScreenOn = true
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                    setFullscreenButtonClickListener { setFullscreen(false) }
+                                }
+                            },
+                            update = { v ->
+                                v.player = exo
+                                v.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Text(
+                            "⤡ Exit fullscreen",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(Color(0xAA000000))
+                                .clickable { setFullscreen(false) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+              }
             }
         }
     }
@@ -816,10 +921,22 @@ private fun HomeTab(
     onTtsBack: () -> Unit,
     onTtsForward: () -> Unit,
     onOpenExternal: () -> Unit,
+    downloadBusy: Boolean,
+    downloadProgress: String,
+    onDownload: () -> Unit,
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
 ) {
     val context = LocalContext.current
+    val dateLabel = remember(nowPlaying?.publishedAt, nowPlaying?.published, infoText?.publishedAt, infoText?.published) {
+        val at = infoText?.publishedAt?.takeIf { it > 0L } ?: nowPlaying?.publishedAt ?: 0L
+        val raw = infoText?.published?.ifBlank { null } ?: nowPlaying?.published ?: ""
+        VideoAge.label(raw, at)
+    }
+    val absoluteDate = remember(dateLabel, nowPlaying?.publishedAt, infoText?.publishedAt) {
+        val at = infoText?.publishedAt?.takeIf { it > 0L } ?: nowPlaying?.publishedAt ?: 0L
+        if (at > 0L) java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US).format(java.util.Date(at)) else ""
+    }
     BackHandler(enabled = fullscreen) { onFullscreen(false) }
     if (fullscreen) {
         Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -893,7 +1010,22 @@ private fun HomeTab(
 
                     Text(nowPlaying?.title ?: "No video selected", fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (nowPlaying != null) {
-                        Text("${nowPlaying.uploader}  ${nowPlaying.duration}  ${nowPlaying.views}", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+                        Text(
+                            listOf(
+                                nowPlaying.uploader.ifBlank { infoText?.uploader.orEmpty() },
+                                nowPlaying.duration,
+                                nowPlaying.views.ifBlank { infoText?.views.orEmpty() },
+                            ).filter { it.isNotBlank() }.joinToString("  "),
+                            fontSize = 12.sp, color = Color(0xFF9FB0C9)
+                        )
+                        if (dateLabel.isNotBlank()) {
+                            Text(
+                                "🗓️ Published: ${if (absoluteDate.isNotBlank()) "$absoluteDate  ($dateLabel)" else dateLabel}",
+                                fontSize = 12.sp, color = Color(0xFFFDE68A), maxLines = 2, overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            Text("🗓️ Publish date not found for this video/source.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AssistChip(onClick = {}, label = { Text(if (playerPlaying) "● Playing" else "● Paused/Ready") })
@@ -939,6 +1071,18 @@ private fun HomeTab(
                         ActionPill("⏩ Forward", onTtsForward, enabled = ttsActive || ttsPaused || transcriptText.isNotBlank())
                         ActionPill("⏹ Stop", onStopReadAloud, enabled = ttsActive || ttsPaused)
                     }
+                    Button(
+                        onClick = onDownload,
+                        enabled = nowPlaying != null && !downloadBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF166534))
+                    ) {
+                        Text(if (downloadBusy) "⏳ Downloading…" else "⬇️ Download this video to Library (offline)")
+                    }
+                    if (downloadProgress.isNotBlank()) {
+                        Text(downloadProgress, fontSize = 11.sp, color = Color(0xFF9BE7A8))
+                    }
+                    Text("Tip: Download saves the same stream you are playing (after Play). Saved files appear in Library → Downloads and re-play offline with no data.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                     Text("TTS: ${ttsStatus} • Uses your phone's TTS engine (offline if an offline voice is installed).", fontSize = 11.sp, color = Color(0xFFB8C7DD))
                     if (streamDesc.isNotBlank()) {
                         Text("Description", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -947,6 +1091,13 @@ private fun HomeTab(
                     if (infoText != null) {
                         Text("Video info (text)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         Text("Title: ${infoText.title}", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+                        if (infoText.uploader.isNotBlank() || infoText.views.isNotBlank()) {
+                            Text(listOf(infoText.uploader, infoText.views).filter { it.isNotBlank() }.joinToString(" • "), fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                        }
+                        if (infoText.publishedAt > 0L || infoText.published.isNotBlank()) {
+                            val iso = if (infoText.publishedAt > 0L) java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US).format(java.util.Date(infoText.publishedAt)) else ""
+                            Text("🗓️ Published: ${listOf(iso, VideoAge.shortAge(infoText.publishedAt)).filter { it.isNotBlank() }.joinToString(" (") + if (iso.isNotBlank() && infoText.publishedAt > 0L) ")" else ""} ${infoText.published.takeIf { it.isNotBlank() && it != iso }?.let { "• $it" } ?: ""}", fontSize = 11.sp, color = Color(0xFFFDE68A))
+                        }
                         Text("Audio: ${infoText.hasAudio} • Video: ${infoText.hasVideo} • Captions: ${infoText.captions.size}", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                     }
                     if (transcriptText.isNotBlank()) {
@@ -1023,6 +1174,10 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
                     listOf(item.uploader, item.duration, item.views).filter { it.isNotBlank() }.joinToString(" • "),
                     fontSize = 11.sp, color = Color(0xFF9FB0C9), maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
+                val age = VideoAge.label(item.published, item.publishedAt)
+                if (age.isNotBlank()) {
+                    Text("🗓️ $age", fontSize = 11.sp, color = Color(0xFFFDE68A), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -1032,7 +1187,7 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
 private fun LibraryTab(
     items: List<LibraryItem>,
     watched: List<VideoItem>,
-    onPlayFile: (String) -> Unit,
+    onPlayFile: (String, String) -> Unit,
     onPlayWatched: (VideoItem) -> Unit,
     onDeleteDownload: (LibraryItem) -> Unit,
     onDeleteWatched: (VideoItem) -> Unit,
@@ -1043,7 +1198,7 @@ private fun LibraryTab(
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Text("📚 Library", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC))
-            Text("Re-watch without re-downloading. Downloads are tiny Companion streams saved on this phone.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Text("Re-watch without re-downloading. Downloads are saved videos/streams on this phone; open one to play it offline.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1060,7 +1215,7 @@ private fun LibraryTab(
                 }
             }
             if (items.isEmpty()) {
-                item { Text("No downloads yet. Open the Companion tab → Watch via Companion. (Saving the stream is available from the notification / Companion page.)", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+                item { Text("No downloads yet. Play a video, then tap “⬇️ Download this video to Library” on the Home tab (or Save a Companion stream from the Companion tab).", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
                 items(items, key = { it.id }) { d ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
@@ -1068,7 +1223,7 @@ private fun LibraryTab(
                             Text(d.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text("${d.tier.ifBlank { "stream" }} • ${formatBytes(d.sizeBytes)} • ${java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale.US).format(java.util.Date(d.createdAt))}", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { onPlayFile(d.file) }) { Text("▶️ Play offline") }
+                                Button(onClick = { onPlayFile(d.file, d.audioFile) }) { Text("▶️ Play offline") }
                                 OutlinedButton(onClick = { onDeleteDownload(d) }) { Text("🗑 Delete") }
                             }
                         }
@@ -1093,6 +1248,8 @@ private fun LibraryTab(
                             Column(modifier = Modifier.weight(1f).clickable { onPlayWatched(v) }) {
                                 Text(v.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 Text(listOf(v.uploader, v.duration).filter { it.isNotBlank() }.joinToString(" • "), fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                                val age = VideoAge.label(v.published, v.publishedAt)
+                                if (age.isNotBlank()) Text("🗓️ $age", fontSize = 11.sp, color = Color(0xFFFDE68A))
                             }
                             TextButton(onClick = { onDeleteWatched(v) }) { Text("✕") }
                         }
@@ -1117,6 +1274,8 @@ private fun SearchTab(
     onQuery: (String) -> Unit,
     searchMode: SearchMode,
     onMode: (SearchMode) -> Unit,
+    searchAge: AgeFilter,
+    onAge: (AgeFilter) -> Unit,
     onSearch: () -> Unit,
     onWebSearch: () -> Unit,
     results: List<VideoItem>,
@@ -1131,6 +1290,14 @@ private fun SearchTab(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                 SearchMode.entries.forEach { m ->
                     FilterChip(selected = searchMode == m, onClick = { onMode(m) }, label = { Text(m.label) })
+                }
+            }
+        }
+        item {
+            Text("🗓️ Video age (filter search by upload time)", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                AgeFilter.entries.forEach { a ->
+                    FilterChip(selected = searchAge == a, onClick = { onAge(a) }, label = { Text(a.label) })
                 }
             }
         }
@@ -1389,9 +1556,95 @@ private fun DoctorTab(
 }
 
 @Composable
+private fun TipBox(text: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0xFF10261C)).padding(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text("💡", fontSize = 14.sp)
+        Spacer(Modifier.width(6.dp))
+        Text(text, fontSize = 12.sp, color = Color(0xFFB8F5CC))
+    }
+}
+
+@Composable
+private fun HelpTab() {
+    val context = LocalContext.current
+    LazyColumn(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("💡 Help & Tips (beginner guide)", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC)) }
+        item { TipBox("Start here: keep the 2G preset on. On 10–20 kbps, audio-only or Transcript is far cheaper than video.") }
+        item { SectionCard("1. Find a video") {
+            Text("Open 🔎 Search. Type a title or topic, pick a mode (Name / Channel / URL) and tap “▶ Search”. Pasting a full YouTube link or video ID in URL mode also works.")
+            Text("Use the 🗓️ Video age filter to show only videos uploaded in the past hour, today, this week, month or year — handy for fresh news.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("2. Play it (low-data)") {
+            Text("Tap a result. The app picks the smallest stream for your preset. “⬇️ Download” in the player saves the exact stream you are playing to Library so you can watch again offline.")
+            Text("Audio-only toggle in ⚙️ Modes saves the most data. Speed and frame skip are also there.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("3. Read instead of watch") {
+            Text("On the Home tab, tap ℹ️ Info for title/description/publish date, 📄 Transcript for text captions, then 🔊 Read aloud to hear it via the phone's TTS engine. Use ⏪ / ⏸ / ⏩ / ⏹ to control reading; the same buttons appear in the notification shade.")
+        } }
+        item { SectionCard("4. Fullscreen") {
+            Text("Tap the ⛶ fullscreen button (or the ⤢ overlay button). The video rotates to landscape and stretches to fill the whole screen. Tap “⤡ Exit fullscreen” or press Back to return.")
+        } }
+        item { SectionCard("5. Three ways to play") {
+            Text("• Direct — phone talks to YouTube directly.\n• gshell route — send through your own relay node.\n• Companion — a second phone/server fetches the lowest source and sends a tiny re-compressed stream (16–36 kbps) for dial-up speeds.")
+            Text("Switch in ⚙️ Modes → Playback mode. Companion needs an address + code from the Companion tab.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("6. Library & Downloads") {
+            Text("📚 Library → Downloads lists saved files (size, date, Play offline, Delete). 👀 Watching remembers videos you played so you can re-open them without searching again.")
+        } }
+        item { SectionCard("7. If playback fails") {
+            Text("Open 🩺 Doctor. Tap “Probe URL” to test the exact link, “Copy report” to share it, or “Open in VLC” to try another player. A 403 (link expired) is retried automatically by switching server edge or refreshing the link.")
+            Text("💡 Tip: switching Wi-Fi ↔ mobile data changes your IP; a fresh Play usually fixes a stubborn 403.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
+        item { SectionCard("More beginner tips") {
+            TipBox("Lower the resolution in ⚙️ Modes → Resolution (144p or Audio only) if video stalls.")
+            Spacer(Modifier.height(6.dp))
+            TipBox("Download while on Wi-Fi, then watch offline later — no data at all.")
+            Spacer(Modifier.height(6.dp))
+            TipBox("Search results show 🗓️ age; older videos are usually not breaking news.")
+            Spacer(Modifier.height(6.dp))
+            TipBox("Use PiP or lock the screen to keep audio playing while you do something else.")
+        } }
+        item { SectionCard("Check for updates") {
+            OutlinedButton(onClick = {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ImmortalBeggar/tricklenet-world-tv/releases")))
+                } catch (_: Exception) {}
+            }) { Text("🌐 Open releases page") }
+            Text("Updates are never installed silently — you choose when to download.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        } }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
 private fun AboutTab() {
+    val context = LocalContext.current
+    val versionName = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+    }
+    val versionCode = remember {
+        runCatching {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+        }.getOrDefault(0L)
+    }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("About Tricklenet World TV 🌍💦📺", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC)) }
+        item { SectionCard("Version") {
+            Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
+            Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+        } }
+        item { SectionCard("Fixed in this version (1.0.24)") {
+            Text("• ⛶ Fullscreen now truly fills the screen (rotates to landscape and stretches the video edge-to-edge instead of just rotating the window).")
+            Text("• ⬇️ Real Download button on the Home player — saves the stream you are playing to Library for offline re-watch.")
+            Text("• 🛡️ Mid-stream HTTP 403s no longer stop playback: the app switches to another server edge and refreshes the link automatically; audio-only and normal video keep going.")
+            Text("• 🗓️ Video publish date and age now shown in Now Playing, Info, Search results and Library, with an upload-time filter in Search.")
+            Text("• 💡 New Help & Tips page with a beginner guide, plus contextual tips throughout the app.")
+            Text("• ℹ️ About page updated: version, this changelog, and the correct TV releases link.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
         item { SectionCard("What this is") {
             Text("An independent Tricklenet-series Android app for YouTube/Internet videos on slow networks (2G/unstable). It is separate from Tricklenet Planetary Radio.")
             Text("Modes: Direct • gshell routing • Companion relay (compress & send only requested content).", fontSize = 12.sp, color = Color(0xFFD7E2F2))
@@ -1402,13 +1655,19 @@ private fun AboutTab() {
             Text("Radio sibling inspired by TERA by Shinichi Okada (MIT) — same series spirit.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
         } }
         item { SectionCard("Update / source") {
-            Text("Default update page / series repo:")
-            Text("https://github.com/ImmortalBeggar/tricklenet-planetary-radio/releases", color = Color(0xFF7DD3FC), fontSize = 12.sp)
-            Text("For TV-specific releases, publish under the same GitHub owner (separate repo or module) and update this link.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("TV releases and source:")
+            Text("https://github.com/ImmortalBeggar/tricklenet-world-tv/releases", color = Color(0xFF7DD3FC), fontSize = 12.sp)
+            OutlinedButton(onClick = {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ImmortalBeggar/tricklenet-world-tv/releases")))
+                } catch (_: Exception) {}
+            }) { Text("🌐 Open releases page") }
+            Text("The update checker only opens this page — it never installs an update by itself.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         } }
         item { SectionCard("Safety / honesty") {
             Text("This build uses public Piped/Invidious APIs for search/stream resolution when available. Availability depends on those instances/network. Direct/relay modes are provided for flexibility; use only on networks/services you own or have permission to use.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
         } }
+        item { Spacer(Modifier.height(16.dp)) }
     }
 }
 

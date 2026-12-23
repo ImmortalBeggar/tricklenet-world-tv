@@ -1,41 +1,40 @@
-# Tricklenet World TV 🌍💦📺 (Android)
+# Tricklenet World TV 🌍💦📺 (debug)
 
-A 2G‑friendly Android YouTube/Internet video app (Tricklenet series). Separate from Tricklenet Planetary Radio.
+`com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## What's in this repo (debug builds)
-- **app/build.gradle.kts** – version `1.0.23‑debug`, versionCode 23
-- **Main activities:** `HomeActivity` (video playback, fullscreen, transcript, TTS, Doctor)
-- **Data** – InnerTube resolver, bounded‑range OkHttp `DataSource`, YouTube metadata/captions, DuckDuckGo web‑video search
-- **Playback (1.0.23)**
-  - Normal mode plays a single muxed progressive stream (video+audio together). Other resolutions use adaptive video + audio merged with `MergingMediaSource` (so audio and video always play together).
-  - Signed‑URL 403 recovery: the DataSource no longer rewrites googlevideo hosts (that invalidated signatures). It follows normal redirects, and on HTTP 403 re‑resolves a fresh signed URL for the same track and retries. Player errors also auto‑retry once after a 403.
-  - Bounded 128 KB ranges with correct `remaining`, HTTP 200 fallback skipping to the requested position.
-  - Fullscreen: expand button on the player + PlayerView fullscreen button → landscape, immersive (system bars hidden); Back exits fullscreen. PiP is entered on Home press when video is playing.
-  - Bug fixes: audio-only stream is used only in audio-only mode; render modes (Unicode/Dot‑matrix) no longer hide a playing video.
-- **UI (Compose):** `HomeTab`, `SearchTab`, `LibraryTab`, `CompanionTab`, `SettingsTab`, `DoctorTab`; text‑first layout, emoji icons, `ActionPill` helpers, caption selection, transcript scroll+copy, read‑aloud (phone TTS, chunked). Buttons are weighted so labels no longer wrap ("YouTube" pill fixed).
-- **Transcript** – multi‑source fetch (json3 → srv3 → raw, plus ASR fallback); deduped, newline‑preserved text; size shown
-- **TTS (offline)** – reads loaded transcript or description; chunked into ~700‑char pieces; **Pause/Resume/Back/Forward/Stop** via notification; uses Android `TextToSpeech` (offline engine)
-- **Notifications** – foreground playback notification with Play/Pause/Stop; TTS notification with chunk progress and transport controls (pause, resume, back, forward, stop)
-- **Library** – Downloads list (local `.ts` files) + Watching history (re‑watch without re‑downloading)
-- **Companion** – server + client protocol over TCP 8765 (`TLNT1|secret|tier|videoId`), MPEG‑TS tiny streams at three tiers (dialup 32×24/3fps, low 48×32/5fps, medium 64×48/7fps); Companion fetches the lowest source quality only and re‑compresses. Save button stores the stream as a local `.ts` download.
-- **Doctor/Diagnostics** – probe URL, copy report, clear log, Open in VLC, resolved host/URL, recent logs, resolver diagnostics
-- **Modes:** Direct (YouTube/Video), gshell routing, Companion relay (companion phone)
-- **Data‑first defaults:** audio‑only = lowest data; transcript/info before play; bounded 128KB ranges
+## Current v1.0.24 debug features
+- Direct Piped/Invidious search + playback (normal mode)
+- **Merged adaptive playback**: normal mode merges the best *video-only* + *audio-only* adaptive streams (so video no longer becomes “audio only” on real links)
+- 2G / Tricklenet presets (audio-only, captions, frame skipping, low resolution, speed)
+- **Video age/date**: publish date/age shown in Now Playing, Info, Search results and Library, plus a search upload-time filter (past hour/today/week/month/year)
+- **Download**: `⬇️ Download this video to Library` saves the stream you are playing (merged video+audio when needed) for offline re-watch
+- Transcript fetch (text) + on-device **TTS read-aloud** with pause/resume/back/forward/stop + notification media controls
+- **Help & Tips** tab for beginners + contextual tips; richer About page (version, changelog, correct TV releases link)
+- True fullscreen: rotates to landscape and stretches the video edge-to-edge
+- gshell routing wizard fields (relay node / port / cmd prefix)
+- 3 playback modes: Direct / gshell wizard / Companion relay
+- 🆘 Companion screen: connect to a local LAN helper over TCP and play or save a tiny re-encoded stream for 10–20 kbps networks
+- 📚 Library tab: offline **Downloads** (saved files) + **Watching** history (re-watch without re-downloading)
+- 🩺 Doctor tab: last resolved URL, player state/buffer, stream probe, log export, Open in VLC, copy/open resolved URL
+- Update check opens the releases page only (no silent self-update)
 
-## How to test
-1. Install the debug APK from `/sdcard/Download/TricklenetWorldTV-debug-1.0.23.apk`
-2. Play a video (Normal preset) → video **and** audio play together; press ⛶ / fullscreen button → landscape fullscreen, Back returns
-3. Switch to audio‑only (2G / Tricklenet 💦 or Modes → Audio only) → audio plays; if a link expires (403) it re‑resolves and resumes
-4. Try **Info → Transcript** → see full text, not just one line
-5. Press **🔊 Read aloud** → listen to chunked TTS; try **⏸ Pause**, **▶️ Resume**, **⏪ Back**, **⏩ Forward**
-6. Leave the app while playback/TTS runs → check the notification panel controls
-7. If playback fails, open **Doctor → Copy report** and share
+### Fixed in 1.0.24
+- Fullscreen now truly fills/stretches the screen (not just rotate the app window).
+- Real visible Download action saves the playing video to Library for offline playback.
+- Mid-stream HTTP 403 handling: switches to an alternate `rrN` googlevideo edge and re-resolves the signed URL (no 8s throttle), so playback/audio-only is less likely to die mid-stream.
+- Video publish date/age surfaced (freshness for news) with an upload-time search filter.
+- Help page, About/changelog, and beginner tips added; TV releases link corrected.
+
+## Installable debug APK
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.24.apk`
 
 ## Build
 ```bash
-./gradlew :app:assembleDebug
+cd /data/user/0/ai.antigem/files/home/projects/tricklenet-internet-tv
+adev './gradlew :app:assembleDebug --console=plain'
 ```
-(If `JAVA_HOME is not set`, use `adev './gradlew :app:assembleDebug --console=plain'`.)
 
-## License
-MIT License (see LICENSE)
+## Notes
+- This is a debug build. Some YouTube links depend on reachable Piped/Invidious instances and YouTube edge behavior.
+- Companion relay is the low-bandwidth path: it fetches the **lowest** source quality and re-compresses to 16–36 kbps MPEG-TS (Dial-up/Low/Medium). It still needs a second device for real LAN testing (Termux/Python + `ffmpeg`).
+- No background auto-updater. Update check opens the releases page only.

@@ -25,6 +25,8 @@ data class LibraryItem(
     val sourceUrl: String = "",
     val tier: String = "",
     val isAudio: Boolean = false,
+    /** Second track (audio-only file) for a merged video+audio download; blank for single-file items. */
+    val audioFile: String = "",
 )
 
 /**
@@ -64,8 +66,9 @@ class LibraryRepository(private val context: Context) {
                 sourceUrl = o.optString("sourceUrl"),
                 tier = o.optString("tier"),
                 isAudio = o.optBoolean("audio", false),
+                audioFile = o.optString("audioFile"),
             )
-        }.filter { File(it.file).exists() }
+        }.filter { File(it.file).exists() && (it.audioFile.isBlank() || File(it.audioFile).exists()) }
     } catch (_: Exception) { emptyList() }
 
     private fun parseVideos(json: String): List<VideoItem> = try {
@@ -76,6 +79,7 @@ class LibraryRepository(private val context: Context) {
                 id = o.optString("id"), title = o.optString("title"), uploader = o.optString("uploader"),
                 duration = o.optString("duration"), thumbnailUrl = o.optString("thumbnail").ifBlank { null },
                 url = o.optString("url"), views = o.optString("views"),
+                published = o.optString("published"), publishedAt = o.optLong("publishedAt"),
             )
         }
     } catch (_: Exception) { emptyList() }
@@ -87,6 +91,7 @@ class LibraryRepository(private val context: Context) {
                 put("id", it.id); put("title", it.title); put("file", it.file)
                 put("size", it.sizeBytes); put("createdAt", it.createdAt)
                 put("sourceUrl", it.sourceUrl); put("tier", it.tier); put("audio", it.isAudio)
+                put("audioFile", it.audioFile)
             })
         }
         context.libraryDataStore.edit { it[itemsKey] = arr.toString() }
@@ -99,6 +104,7 @@ class LibraryRepository(private val context: Context) {
                 put("id", v.id); put("title", v.title); put("uploader", v.uploader)
                 put("duration", v.duration); put("thumbnail", v.thumbnailUrl ?: "")
                 put("url", v.url); put("views", v.views)
+                put("published", v.published); put("publishedAt", v.publishedAt)
             })
         }
         context.libraryDataStore.edit { it[watchedKey] = arr.toString() }
@@ -133,7 +139,10 @@ class LibraryRepository(private val context: Context) {
 
     suspend fun removeDownload(id: String) = withContext(Dispatchers.IO) {
         val cur = parseItems(context.libraryDataStore.data.first()[itemsKey] ?: "[]")
-        cur.firstOrNull { it.id == id }?.let { runCatching { File(it.file).delete() } }
+        cur.firstOrNull { it.id == id }?.let {
+            runCatching { File(it.file).delete() }
+            if (it.audioFile.isNotBlank()) runCatching { File(it.audioFile).delete() }
+        }
         saveItems(cur.filterNot { it.id == id })
     }
 
