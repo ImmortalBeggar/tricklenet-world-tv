@@ -165,6 +165,17 @@ class LibraryRepository(private val context: Context) {
         return File(downloadsDir(), name)
     }
 
+    /**
+     * Stable destination for a resumable download: the same (video, tier, track kind) always maps
+     * to the same file so its `.part` sibling can be found after pause or process restart.
+     */
+    fun fileForDownload(videoId: String, tier: String, kind: String, ext: String = "mp4"): File {
+        val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "video" }
+        val safeTier = tier.replace(Regex("[^A-Za-z0-9_-]"), "_").take(28).ifBlank { "video" }
+        val safeKind = kind.replace(Regex("[^A-Za-z0-9_-]"), "_").take(12).ifBlank { "media" }
+        return File(downloadsDir(), "TricklenetTV_${safeId}_${safeTier}_${safeKind}.$ext")
+    }
+
     fun totalDownloadsBytes(items: List<LibraryItem>): Long = items.sumOf { it.sizeBytes }
 
     fun exportWatchedJson(list: List<VideoItem>): String = JSONArray().apply {

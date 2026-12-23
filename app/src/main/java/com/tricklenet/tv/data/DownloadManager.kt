@@ -1,0 +1,279 @@
+package com.tricklenet.tv.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+private val Context.downloadJobsDataStore by preferencesDataStore(name = "tricklenet_download_jobs")
+
+enum class DlStatus(val label: String) {
+    QUEUED("Queued"), RUNNING("Downloading"), PAUSED("Paused"),
+    DONE("Done"), ERROR("Failed"), CANCELLED("Cancelled"),
+}
+
+data class DownloadJob(
+    val key: String,
+    val videoId: String,
+    val title: String,
+    val tierLabel: String,
+    val playable: PlayableSource,
+    val status: DlStatus = DlStatus.QUEUED,
+    val bytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val cachedBytes: Long = 0L,
+    val error: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val videoPath: String = "",
+    val audioPath: String = "",
+    val libraryId: String = "",
+) {
+    val progress: Float get() = if (totalBytes > 0L) (bytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+    val partFiles: List<File>
+        get() = listOfNotNull(
+            videoPath.takeIf { it.isNotBlank() }?.let { MediaDownloader.partFileFor(it) },
+            audioPath.takeIf { it.isNotBlank() }?.let { MediaDownloader.partFileFor(it) },
+        )
+    val playableParts: List<File> get() = partFiles.filter { it.exists() && it.length() > 0L }
+}
+
+/**
+ * Persistent, data-efficient download manager.
+ *
+ * - One active transfer at a time; all other jobs stay queued/paused so a 10–20 kbps link is never
+ *   saturated by parallel downloads.
+ * - Every chunk goes through [MediaChunkCache]: bytes already fetched during playback are reused
+ *   with zero network traffic, and downloaded chunks are available instantly for playback.
+ * - Jobs and `.part` files survive process death; on launch, interrupted jobs become PAUSED so the
+ *   user explicitly decides when to spend more data.
+ * - A mid-stream 403 refreshes the signed URL and resumes without discarding partial progress.
+ */
+class DownloadManager(
+    private val context: Context,
+    private val repo: VideoRepository,
+    private val lib: LibraryRepository,
+    val cache: MediaChunkCache,
+) {
+    private val jobsKey = stringPreferencesKey("download_jobs_v1")
+    val jobs = MutableStateFlow<List<DownloadJob>>(emptyList())
+    private var scope: CoroutineScope? = null
+    private var activeJob: Job? = null
+    private var activeKey: String? = null
+    @Volatile private var pauseNow = false
+    @Volatile private var cancelNow = false
+    private var stopPumping = false
+
+    fun attach(scope: CoroutineScope) { this.scope = scope }
+
+    suspend fun load() = withContext(Dispatchers.IO) {
+        val raw = context.downloadJobsDataStore.data.first()[jobsKey] ?: "[]"
+        val loaded = parseJobs(raw).map { j ->
+            // Never auto-spend mobile data after a restart: interrupted jobs wait for a tap.
+            if (j.status == DlStatus.RUNNING || j.status == DlStatus.QUEUED) j.copy(status = DlStatus.PAUSED) else j
+        }
+        jobs.value = loaded.filterNot { it.status == DlStatus.CANCELLED }
+    }
+
+    private suspend fun persist() {
+        val arr = JSONArray()
+        jobs.value.forEach { j ->
+            arr.put(JSONObject().apply {
+                put("key", j.key); put("videoId", j.videoId); put("title", j.title)
+                put("tierLabel", j.tierLabel); put("status", j.status.name)
+                put("bytes", j.bytes); put("totalBytes", j.totalBytes)
+                put("cachedBytes", j.cachedBytes); put("error", j.error)
+                put("createdAt", j.createdAt); put("updatedAt", j.updatedAt)
+                put("videoPath", j.videoPath); put("audioPath", j.audioPath)
+                put("libraryId", j.libraryId)
+                put("playable", JSONObject().apply {
+                    put("videoUrl", j.playable.videoUrl ?: "")
+                    put("audioUrl", j.playable.audioUrl ?: "")
+                    put("audioOnly", j.playable.audioOnly)
+                    put("merged", j.playable.merged)
+                    put("label", j.playable.label)
+                })
+            })
+        }
+        context.downloadJobsDataStore.edit { it[jobsKey] = arr.toString() }
+    }
+
+    private fun parseJobs(raw: String): List<DownloadJob> = try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val p = o.optJSONObject("playable")
+            DownloadJob(
+                key = o.optString("key"),
+                videoId = o.optString("videoId"),
+                title = o.optString("title"),
+                tierLabel = o.optString("tierLabel"),
+                playable = PlayableSource(
+                    videoUrl = p?.optString("videoUrl")?.ifBlank { null },
+                    audioUrl = p?.optString("audioUrl")?.ifBlank { null },
+                    audioOnly = p?.optBoolean("audioOnly") ?: false,
+                    merged = p?.optBoolean("merged") ?: false,
+                    label = p?.optString("label") ?: "",
+                ),
+                status = runCatching { DlStatus.valueOf(o.optString("status")) }.getOrDefault(DlStatus.PAUSED),
+                bytes = o.optLong("bytes"),
+                totalBytes = o.optLong("totalBytes"),
+                cachedBytes = o.optLong("cachedBytes"),
+                error = o.optString("error"),
+                createdAt = o.optLong("createdAt"),
+                updatedAt = o.optLong("updatedAt"),
+                videoPath = o.optString("videoPath"),
+                audioPath = o.optString("audioPath"),
+                libraryId = o.optString("libraryId"),
+            )
+        }
+    } catch (_: Exception) { emptyList() }
+
+    private fun update(key: String, transform: (DownloadJob) -> DownloadJob) {
+        jobs.value = jobs.value.map { if (it.key == key) transform(it) else it }
+        scope?.launch { persist() }
+    }
+
+    /** Enqueue a new download for the exact stream the player resolved, then run it. */
+    fun enqueue(videoId: String, title: String, playable: PlayableSource, tierLabel: String): DownloadJob? {
+        if (playable.primaryUrl == null) return null
+        val key = "$videoId|$tierLabel|${MediaDownloader.contentLengthFor(playable.primaryUrl!!)}"
+        val existing = jobs.value.firstOrNull { it.key == key && it.status != DlStatus.CANCELLED }
+        if (existing != null && (existing.status == DlStatus.RUNNING || existing.status == DlStatus.QUEUED)) return existing
+        if (existing != null && existing.status == DlStatus.DONE) return existing
+        val plan = MediaDownloader.planFor(videoId, playable, cache, lib, tierLabel)
+        val job = DownloadJob(
+            key = key, videoId = videoId, title = title, tierLabel = tierLabel,
+            playable = playable, status = DlStatus.QUEUED, totalBytes = plan.totalBytes,
+            videoPath = plan.videoPath, audioPath = plan.audioPath,
+        )
+        jobs.value = listOf(job) + jobs.value.filterNot { it.key == key }
+        scope?.launch { persist() }
+        pump()
+        return job
+    }
+
+    fun pause(key: String) {
+        if (activeKey == key) { pauseNow = true; return }
+        update(key) { it.copy(status = DlStatus.PAUSED, error = "") }
+    }
+
+    fun cancel(key: String) {
+        if (activeKey == key) { cancelNow = true; return }
+        // No active transfer: delete any stale .part immediately.
+        jobs.value.firstOrNull { it.key == key }?.partFiles?.forEach { runCatching { it.delete() } }
+        jobs.value = jobs.value.filterNot { it.key == key }
+        scope?.launch { persist() }
+    }
+
+    fun resume(key: String) { pump(key) }
+
+    fun retry(key: String) { update(key) { it.copy(status = DlStatus.QUEUED, error = "") }; pump(key) }
+
+    fun dismiss(key: String) {
+        jobs.value.firstOrNull { it.key == key }?.partFiles?.forEach { runCatching { it.delete() } }
+        jobs.value = jobs.value.filterNot { it.key == key }
+        scope?.launch { persist() }
+    }
+
+    /** Start the requested job (or the first queued job if none specified), unless one is active. */
+    private fun pump(preferredKey: String? = null) {
+        if (activeJob?.isActive == true) return
+        val next = jobs.value.firstOrNull { it.key == preferredKey && it.status in listOf(DlStatus.QUEUED, DlStatus.PAUSED) }
+            ?: jobs.value.firstOrNull { it.status == DlStatus.QUEUED }
+            ?: return
+        activeKey = next.key
+        pauseNow = false
+        cancelNow = false
+        stopPumping = false
+        activeJob = scope?.launch { run(next.key) }
+    }
+
+    private suspend fun run(key: String) {
+        var job = jobs.value.firstOrNull { it.key == key } ?: return
+        update(key) { it.copy(status = DlStatus.RUNNING, error = "") }
+        var refreshed = false
+        while (true) {
+            val result = MediaDownloader.download(
+                baseClient = repo.mediaClient,
+                repo = lib,
+                cache = cache,
+                videoId = job.videoId,
+                title = job.title,
+                uploader = "",
+                playable = job.playable,
+                tierLabel = job.tierLabel,
+                onProgress = { bytes, cachedBytes ->
+                    update(key) { it.copy(bytes = bytes, totalBytes = maxOf(it.totalBytes, bytes), cachedBytes = cachedBytes) }
+                },
+                pause = { pauseNow },
+                cancel = { cancelNow },
+            )
+            if (result.ok) {
+                update(key) {
+                    it.copy(status = DlStatus.DONE, bytes = result.bytes, totalBytes = maxOf(it.totalBytes, result.bytes),
+                        cachedBytes = result.cachedBytes, videoPath = result.videoFile, audioPath = result.audioFile,
+                        libraryId = result.item?.id.orEmpty(), error = "", updatedAt = System.currentTimeMillis())
+                }
+                activeKey = null
+                break
+            }
+            if (result.paused) {
+                update(key) { it.copy(status = DlStatus.PAUSED, bytes = result.bytes, cachedBytes = result.cachedBytes, updatedAt = System.currentTimeMillis()) }
+                // Pausing is an explicit "stop spending data" action: don't auto-start the next job.
+                stopPumping = true
+                activeKey = null
+                break
+            }
+            if (result.cancelled) {
+                jobs.value = jobs.value.filterNot { it.key == key }
+                scope?.launch { persist() }
+                stopPumping = true
+                activeKey = null
+                break
+            }
+            // Signed URL expired: refresh once, keeping the same source format so .part stays valid.
+            if (!refreshed && (result.error.contains("403") || result.error.contains("410"))) {
+                refreshed = true
+                val fresh = withContext(Dispatchers.IO) {
+                    (if (repo.isCurrentVideo(job.videoId)) repo.retryFreshForCurrent() else null)
+                        ?: repo.reResolveForVideo(job.videoId, job.playable)
+                }
+                if (fresh != null) {
+                    val sameFormat = sameKeys(job.videoId, job.playable, fresh)
+                    if (!sameFormat) {
+                        // Different itag -> old .part belongs to a different byte stream; start clean.
+                        job.partFiles.forEach { runCatching { it.delete() } }
+                    }
+                    val newPlan = MediaDownloader.planFor(job.videoId, fresh, cache, lib, job.tierLabel)
+                    job = job.copy(playable = fresh, bytes = 0L, cachedBytes = 0L,
+                        videoPath = newPlan.videoPath, audioPath = newPlan.audioPath)
+                    update(key) { job.copy(status = DlStatus.RUNNING, totalBytes = newPlan.totalBytes, error = "") }
+                    continue
+                }
+            }
+            update(key) { it.copy(status = DlStatus.ERROR, error = result.error.take(160), bytes = result.bytes, cachedBytes = result.cachedBytes, updatedAt = System.currentTimeMillis()) }
+            stopPumping = true
+            activeKey = null
+            break
+        }
+        activeKey = null
+        if (!stopPumping) pump()
+    }
+
+    private fun sameKeys(videoId: String, a: PlayableSource, b: PlayableSource): Boolean {
+        val ka = listOfNotNull(a.videoUrl, a.audioUrl).mapNotNull { cache.keyFor(it, videoId) }
+        val kb = listOfNotNull(b.videoUrl, b.audioUrl).mapNotNull { cache.keyFor(it, videoId) }
+        return ka.isNotEmpty() && ka == kb
+    }
+}

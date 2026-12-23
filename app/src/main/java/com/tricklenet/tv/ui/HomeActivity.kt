@@ -77,7 +77,7 @@ import kotlinx.coroutines.withContext
 import androidx.lifecycle.lifecycleScope
 import java.util.Locale
 
-private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
+private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), DOWNLOADS("Downloads"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
 
 private const val TV_NOTIF_CHANNEL = "tv_playback"
 private const val TV_NOTIF_ID = 2201
@@ -96,6 +96,7 @@ private const val TV_ACTION_FORWARD_15 = "com.tricklenet.tv.action.FORWARD_15"
 class HomeActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var repoRef: VideoRepository? = null
+    private var dlManagerRef: DownloadManager? = null
     private val playerStatus = mutableStateOf("")
     private val isPlayingState = mutableStateOf(false)
     private val isFullscreenState = mutableStateOf(false)
@@ -153,6 +154,10 @@ class HomeActivity : ComponentActivity() {
         val repo = VideoRepository(applicationContext)
         repoRef = repo
         val lib = LibraryRepository(applicationContext)
+        val dl = DownloadManager(applicationContext, repo, lib, repo.chunkCache)
+        dl.attach(lifecycleScope)
+        lifecycleScope.launch { dl.load() }
+        dlManagerRef = dl
         val exo = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(repo.mediaDataSourceFactory()))
             .build()
@@ -273,6 +278,14 @@ class HomeActivity : ComponentActivity() {
             val history by repo.searchHistory.collectAsState(initial = emptyList())
             val libraryItems by lib.items.collectAsState(initial = emptyList())
             val watchedItems by lib.watched.collectAsState(initial = emptyList())
+            val dlJobs by dl.jobs.collectAsState(initial = emptyList())
+            var cacheSize by remember { mutableLongStateOf(repo.chunkCache.sizeBytes()) }
+            val activeDl = dlJobs.firstOrNull { it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED }
+            val downloadBusy = activeDl != null
+            val downloadProgress = activeDl?.let {
+                "⬇️ ${formatBytes(it.bytes)}${if (it.totalBytes > 0) "/${formatBytes(it.totalBytes)}" else ""}" +
+                    if (it.cachedBytes > 0) " • ♻️ ${formatBytes(it.cachedBytes)} cache" else ""
+            }.orEmpty()
 
             var query by remember { mutableStateOf("") }
             var searchMode by remember { mutableStateOf(SearchMode.NAME) }
@@ -293,8 +306,6 @@ class HomeActivity : ComponentActivity() {
             var transcriptText by remember { mutableStateOf("") }
             var transcriptLoading by remember { mutableStateOf(false) }
             var lastPlayable by remember { mutableStateOf<PlayableSource?>(null) }
-            var downloadBusy by remember { mutableStateOf(false) }
-            var downloadProgress by remember { mutableStateOf("") }
             var searchAge by remember { mutableStateOf(AgeFilter.ANY) }
 
             fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
@@ -549,58 +560,50 @@ class HomeActivity : ComponentActivity() {
             fun startDownload() {
                 val initialPlan = lastPlayable ?: run { toast("Play a video first, then download the same stream."); return }
                 val item = nowPlaying ?: run { toast("Play a video first, then download."); return }
-                if (downloadBusy) { toast("Download already running…"); return }
                 val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                scope.launch {
-                    downloadBusy = true
-                    downloadProgress = "⬇️ Starting download…"
-                    status = downloadProgress
-                    var plan = initialPlan
-                    var res = MediaDownloader.download(
-                        baseClient = repo.mediaClient,
-                        repo = lib,
-                        videoId = id,
-                        title = streamTitle.ifBlank { item.title },
-                        uploader = item.uploader,
-                        playable = plan,
-                        tierLabel = if (plan.audioOnly) "audio" else plan.label.ifBlank { "video" },
-                        onProgress = { bytes ->
-                            downloadProgress = "⬇️ Downloaded ${formatBytes(bytes)}…"
-                            status = downloadProgress
-                        },
-                    )
-                    // If the signed URL expired (403), resolve & verify a fresh one and retry once.
-                    if (!res.ok && !res.cancelled && res.error.contains("403")) {
-                        downloadProgress = "⬇️ Link expired - refreshing…"
-                        status = downloadProgress
-                        val fresh = withContext(Dispatchers.IO) { repo.retryFreshForCurrent() }
-                        if (fresh != null) {
-                            plan = fresh
-                            lastPlayable = fresh
-                            res = MediaDownloader.download(
-                                baseClient = repo.mediaClient,
-                                repo = lib,
-                                videoId = id,
-                                title = streamTitle.ifBlank { item.title },
-                                uploader = item.uploader,
-                                playable = plan,
-                                tierLabel = if (plan.audioOnly) "audio" else plan.label.ifBlank { "video" },
-                                onProgress = { bytes ->
-                                    downloadProgress = "⬇️ Downloaded ${formatBytes(bytes)}…"
-                                    status = downloadProgress
-                                },
-                            )
-                        }
-                    }
-                    downloadBusy = false
-                    if (res.ok) {
-                        val msg = "✅ Saved to Library • ${formatBytes(res.bytes)}"
-                        status = msg; downloadProgress = msg; toast(msg)
-                    } else {
-                        val msg = if (res.cancelled) "Download cancelled" else "Download failed: ${res.error.take(120)}"
-                        status = msg; downloadProgress = ""; toast(msg)
+                val tier = if (initialPlan.audioOnly) "audio" else initialPlan.label.ifBlank { "video" }
+                val job = dl.enqueue(id, streamTitle.ifBlank { item.title }, initialPlan, tier)
+                if (job == null) { toast("No playable stream to download"); return }
+                toast("📥 Added to Downloads • reuses playback cache")
+                status = "📥 Download queued — see Downloads tab for pause / resume."
+                tab = Tab.DOWNLOADS
+                cacheSize = repo.chunkCache.sizeBytes()
+            }
+
+            /** Plays already downloaded bytes from .part files while a download is paused or failed. */
+            fun playLocalFiles(paths: List<java.io.File>, label: String) {
+                val valid = paths.filter { it.exists() && it.length() > 0L }
+                if (valid.isEmpty()) { toast("No partial data available yet"); return }
+                val source: MediaSource = if (valid.size == 1) {
+                    buildSource(Uri.fromFile(valid[0]).toString())
+                } else {
+                    MergingMediaSource(*valid.map { buildSource(Uri.fromFile(it).toString()) }.toTypedArray())
+                }
+                exo.setMediaSource(source)
+                exo.prepare()
+                exo.playWhenReady = true
+                showPlayer = true
+                tab = Tab.HOME
+                status = "📺 Playing $label (${formatBytes(valid.sumOf { it.length() })} on device)"
+            }
+
+            fun playPart(job: DownloadJob) {
+                if (job.videoPath.isNotBlank() && job.audioPath.isNotBlank()) {
+                    val v = MediaDownloader.partFileFor(job.videoPath)
+                    val a = MediaDownloader.partFileFor(job.audioPath)
+                    if (v.exists() && v.length() > 0 && a.exists() && a.length() > 0) {
+                        playLocalFiles(listOf(v, a), "partial download"); return
                     }
                 }
+                playLocalFiles(job.playableParts, "partial download")
+            }
+
+            fun playSaved(item: LibraryItem) {
+                val files = listOfNotNull(
+                    java.io.File(item.file).takeIf { it.exists() },
+                    item.audioFile.takeIf { it.isNotBlank() }?.let { java.io.File(it).takeIf { f -> f.exists() } },
+                )
+                playLocalFiles(files, "offline download")
             }
 
             MaterialTheme(colorScheme = darkColorScheme(
@@ -636,6 +639,7 @@ class HomeActivity : ComponentActivity() {
                             NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Text("🏠", fontSize = 18.sp) }, label = { Text("Home", fontSize = 11.sp) })
                             NavigationBarItem(selected = tab == Tab.SEARCH, onClick = { tab = Tab.SEARCH }, icon = { Text("🔎", fontSize = 18.sp) }, label = { Text("Search", fontSize = 11.sp) })
                             NavigationBarItem(selected = tab == Tab.LIBRARY, onClick = { tab = Tab.LIBRARY }, icon = { Text("📚", fontSize = 18.sp) }, label = { Text("Library", fontSize = 11.sp) })
+                            NavigationBarItem(selected = tab == Tab.DOWNLOADS, onClick = { tab = Tab.DOWNLOADS; cacheSize = repo.chunkCache.sizeBytes() }, icon = { Text("📥", fontSize = 18.sp) }, label = { Text("Downloads", fontSize = 10.sp) })
                             NavigationBarItem(selected = tab == Tab.COMPANION, onClick = { tab = Tab.COMPANION }, icon = { Text("📡", fontSize = 18.sp) }, label = { Text("Companion", fontSize = 11.sp) })
                             NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Text("⚙️", fontSize = 18.sp) }, label = { Text("Modes", fontSize = 11.sp) })
                         }
@@ -794,6 +798,20 @@ class HomeActivity : ComponentActivity() {
                                 onOpenFolder = {
                                     toast("Downloads folder: ${lib.downloadsDir().absolutePath}")
                                 },
+                            )
+                            Tab.DOWNLOADS -> DownloadsTab(
+                                jobs = dlJobs,
+                                saved = libraryItems,
+                                cacheSize = cacheSize,
+                                onPause = { dl.pause(it) },
+                                onResume = { dl.resume(it); cacheSize = repo.chunkCache.sizeBytes() },
+                                onCancel = { dl.cancel(it); toast("Download cancelled") },
+                                onRetry = { dl.retry(it); toast("Retrying download…") },
+                                onDismiss = { dl.dismiss(it) },
+                                onPlayPart = { playPart(it) },
+                                onPlaySaved = { playSaved(it) },
+                                onDeleteSaved = { item -> scope.launch { lib.removeDownload(item.id); toast("Deleted ${item.title.take(30)}") } },
+                                onClearCache = { repo.chunkCache.clear(); cacheSize = 0L; toast("🧹 Playback cache cleared (saved downloads kept)") },
                             )
                             Tab.COMPANION -> CompanionTab(
                                 companionUrl = companionUrl,
@@ -1405,7 +1423,7 @@ private fun LibraryTab(
     }
 }
 
-private fun formatBytes(b: Long): String = when {
+internal fun formatBytes(b: Long): String = when {
     b >= 1_000_000_000 -> "%.2f GB".format(b / 1_000_000_000.0)
     b >= 1_000_000 -> "%.1f MB".format(b / 1_000_000.0)
     b >= 1_000 -> "%.1f KB".format(b / 1_000.0)
@@ -1852,7 +1870,17 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.27)") {
+        item { SectionCard("Fixed in this version (1.0.29)") {
+            Text("• 📥 Proper Downloads manager: Pause / Resume / Cancel / Retry / Dismiss, one transfer at a time, byte-range resume via .part files, and jobs survive app restarts as Paused.")
+            Text("• ♻️ No more double-downloading: playback and Downloads share a persistent 256 KB byte-range cache, so bytes already watched are reused with zero network traffic.")
+            Text("• 📺 Play partial downloads from .part files while paused or failed; finished downloads still play offline from Library.")
+            Text("• 🛡️ A 403 during a background download refreshes the signed URL and resumes without discarding partial progress.")
+        } }
+        item { SectionCard("Fixed in 1.0.28") {
+            Text("• 🎚️ Seek bar with elapsed/total time and buffered hint, plus -15s/+15s buttons and notification seek actions.")
+            Text("• 📏 Video length + 'Estimate size' before downloading; portrait-aware fullscreen with Fit/Fill toggle.")
+        } }
+        item { SectionCard("Fixed in 1.0.27") {
             Text("• 📂 Offline downloads now play from Library: local file:// downloads use Media3's file data source instead of the HTTP/OkHttp stream client (which rejected 'file' URLs).")
             Text("• 🎬 Merged video+audio offline downloads also play back together correctly.")
         } }

@@ -6,30 +6,41 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Saves the stream the player already resolved (video-only, audio-only or both tracks of a merged
- * adaptive source) straight to the app's downloads folder, so it can be re-watched offline from
- * Library without re-downloading. Works on any HTTP(S) signed URL, including direct YouTube URLs.
+ * Saves the stream the player already resolved straight to the app's downloads folder.
  *
- * For a merged adaptive source two files are written (e.g. `.mp4` video + `.m4a` audio); the
- * Library entry references both and the player re-merges them on playback.
+ * Data-efficiency contract: every 256 KB chunk is read through [MediaChunkCache] first, so bytes
+ * already fetched during playback are reused with ZERO network traffic; newly fetched chunks are
+ * written into the cache for future playback. Downloads are resumable via persistent `.part` files
+ * and can be paused/cancelled at any byte boundary.
+ *
+ * For a merged adaptive source two files are written (video + audio); the Library entry references
+ * both and the player re-merges them on playback.
  */
 object MediaDownloader {
     data class Result(
         val ok: Boolean,
         val item: LibraryItem? = null,
         val bytes: Long = 0,
+        val cachedBytes: Long = 0,
         val error: String = "",
         val cancelled: Boolean = false,
+        val paused: Boolean = false,
+        val videoFile: String = "",
+        val audioFile: String = "",
     )
 
     private class HttpFailure(val code: Int, val host: String) :
         java.io.IOException("HTTP $code (host=$host)")
+
+    class PausedException : java.io.IOException("Paused")
+    class CancelledException : java.io.IOException("Cancelled")
 
     private fun clientFor(base: OkHttpClient): OkHttpClient = base.newBuilder()
         .followRedirects(false)
@@ -68,7 +79,7 @@ object MediaDownloader {
         throw HttpFailure(-1, "?")
     }
 
-    private fun extFor(url: String, mimeHint: String = ""): String {
+    fun extFor(url: String, mimeHint: String = ""): String {
         val u = url.lowercase()
         val m = mimeHint.lowercase()
         return when {
@@ -78,9 +89,6 @@ object MediaDownloader {
             else -> "mp4"
         }
     }
-
-    private fun isAudioUrl(url: String, mimeHint: String = ""): Boolean =
-        url.contains("mime=audio") || mimeHint.startsWith("audio/")
 
     private fun alternateEdge(url: String, skip: Set<String>): String? {
         val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return null
@@ -92,90 +100,203 @@ object MediaDownloader {
             .firstOrNull { it !in skip }
     }
 
+    private fun partFor(dest: File): File = File(dest.parentFile, dest.name + ".part")
+
+    /** Estimated total bytes for one URL from its clen query parameter, if present. */
+    fun contentLengthFor(url: String): Long =
+        Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+
     /**
-     * Streams one URL to [dest] in bounded 256 KB Range chunks (the same window playback uses),
-     * resuming on transient failures and hopping rrN edges on 403/410.
+     * Streams one URL to [dest] in cache-aligned 256 KB chunks.
+     *  - Cached chunks are copied with zero network use.
+     *  - Missing chunks are fetched once and saved into [cache].
+     *  - `.part` persists across pause/resume; on resume, at most one partial chunk is re-requested.
      */
     private suspend fun fetchToFile(
         baseClient: OkHttpClient,
+        cache: MediaChunkCache,
+        cacheKey: String,
         url: String,
         dest: File,
-        onProgress: (Long) -> Unit,
-        stop: () -> Boolean,
-    ): Long = withContext(Dispatchers.IO) {
+        onProgress: (bytes: Long, fromCache: Long) -> Unit,
+        pause: () -> Boolean,
+        cancel: () -> Boolean,
+    ): Pair<Long, Long> = withContext(Dispatchers.IO) {
         val client = clientFor(baseClient)
-        val tmp = File(dest.parentFile, dest.name + ".part")
-        val clen = Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
-        var written = 0L
-        var attempt = 0
+        val tmp = partFor(dest)
+        val clen = contentLengthFor(url)
+        var written = if (tmp.exists()) tmp.length() else 0L
+        // Align to cache chunk boundary (on resume, partially written tail chunk is re-fetched).
+        val aligned = (written / MediaChunkCache.CHUNK) * MediaChunkCache.CHUNK
+        if (written != aligned) {
+            runCatching { RandomAccessFileCompat.truncate(tmp, aligned) }
+            written = aligned
+        }
+        var cacheHits = 0L
         var currentUrl = url
         val triedEdges = mutableSetOf<String>()
-        tmp.delete()
+        var attempt = 0
+
         try {
-            var done = false
-            while (!done) {
-                if (stop()) throw CancelledException()
-                if (clen != null && written >= clen) break
-                val start = written
-                val end = if (clen != null) minOf(start + STREAM_CHUNK_BYTES - 1L, clen - 1L)
-                          else start + STREAM_CHUNK_BYTES - 1L
-                val rangeHdr = "bytes=$start-$end"
-                attempt++
-                try {
-                    openChunk(client, currentUrl, rangeHdr).use { resp ->
-                        val body = resp.body ?: throw java.io.IOException("Empty body")
-                        BufferedOutputStream(FileOutputStream(tmp, true), 64 * 1024).use { fos ->
-                            val buf = ByteArray(32 * 1024)
+            while (true) {
+                if (cancel()) throw CancelledException()
+                if (pause()) throw PausedException()
+                if (clen > 0L && written >= clen) break
+
+                val idx = written / MediaChunkCache.CHUNK
+                val chunkStart = idx * MediaChunkCache.CHUNK
+                val chunkEnd = minOf(chunkStart + MediaChunkCache.CHUNK - 1L, if (clen > 0L) clen - 1L else Long.MAX_VALUE)
+                val cached = cache.readChunk(cacheKey, idx, clen)
+
+                BufferedOutputStream(FileOutputStream(tmp, written > 0), 64 * 1024).use { fos ->
+                    if (cached != null) {
+                        val from = (written - chunkStart).toInt().coerceIn(0, cached.size)
+                        if (from < cached.size) {
+                            fos.write(cached, from, cached.size - from)
+                            written += (cached.size - from).toLong()
+                            cacheHits += (cached.size - from).toLong()
+                            onProgress(written, cacheHits)
+                        }
+                        attempt = 0
+                        return@use
+                    }
+
+                    val rangeHdr = "bytes=$chunkStart-$chunkEnd"
+                    attempt++
+                    try {
+                        openChunk(client, currentUrl, rangeHdr).use { resp ->
+                            val body = resp.body ?: throw java.io.IOException("Empty body")
                             val src = body.byteStream()
+                            val buf = ByteArray(32 * 1024)
+                            val acc = ByteArrayOutputStream()
+                            // If server ignored Range (200), drop the prefix before chunkStart.
+                            if (resp.code == 200 && chunkStart > 0L) {
+                                var drop = chunkStart
+                                while (drop > 0L) {
+                                    if (pause()) throw PausedException()
+                                    if (cancel()) throw CancelledException()
+                                    val n = src.read(buf, 0, minOf(drop, buf.size.toLong()).toInt())
+                                    if (n < 0) break
+                                    drop -= n
+                                }
+                            }
+                            var seen = 0L
+                            var eof = false
                             while (true) {
-                                if (stop()) { fos.close(); throw CancelledException() }
+                                if (pause()) throw PausedException()
+                                if (cancel()) throw CancelledException()
                                 val n = src.read(buf)
-                                if (n < 0) break
+                                if (n < 0) { eof = true; break }
                                 if (n == 0) continue
-                                fos.write(buf, 0, n)
-                                written += n
-                                onProgress(written)
+                                acc.write(buf, 0, n)
+                                seen += n
+                                val streamOffset = chunkStart + seen
+                                if (streamOffset > written) {
+                                    val from = maxOf(0, (written - (streamOffset - n)).toInt())
+                                    val len = minOf(n, (streamOffset - written).toInt()) - from
+                                    if (len > 0) {
+                                        fos.write(buf, from, len)
+                                        written += len
+                                        onProgress(written, cacheHits)
+                                    }
+                                }
+                                if (clen > 0L && written >= clen) break
+                            }
+                            val full = eof || resp.code == 200 || seen < (chunkEnd - chunkStart + 1L)
+                            if (acc.size() > 0) {
+                                cache.writeChunk(cacheKey, idx, acc.toByteArray(), clen, full && (clen <= 0L || chunkEnd >= clen - 1L))
                             }
                         }
                         attempt = 0
-                        // 200 = server ignored Range and sent the whole file; 206 short chunk = EOF.
-                        done = resp.code == 200 || (written - start) < (end - start + 1L)
-                    }
-                } catch (e: CancelledException) {
-                    throw e
-                } catch (e: java.io.IOException) {
-                    val code = (e as? HttpFailure)?.code ?: -1
-                    val host = (e as? HttpFailure)?.host ?: "?"
-                    TvLog.add("DOWNLOAD", "attempt $attempt http=$code host=$host range=$rangeHdr: ${e.message?.take(80)}")
-                    if (code == 403 || code == 410 || code in 300..399 || code == -1) {
-                        triedEdges += currentUrl
-                        val alt = alternateEdge(currentUrl, triedEdges)
-                        if (alt != null) {
-                            TvLog.add("DOWNLOAD", "403 -> alt edge ${Uri.parse(alt).host}")
-                            currentUrl = alt
-                            continue
+                    } catch (e: PausedException) {
+                        throw e
+                    } catch (e: CancelledException) {
+                        throw e
+                    } catch (e: java.io.IOException) {
+                        val code = (e as? HttpFailure)?.code ?: -1
+                        val host = (e as? HttpFailure)?.host ?: "?"
+                        TvLog.add("DOWNLOAD", "attempt $attempt http=$code host=$host range=$rangeHdr: ${e.message?.take(80)}")
+                        if (code == 403 || code == 410 || code in 300..399 || code == -1) {
+                            triedEdges += currentUrl
+                            val alt = alternateEdge(currentUrl, triedEdges)
+                            if (alt != null) {
+                                TvLog.add("DOWNLOAD", "403 -> alt edge ${Uri.parse(alt).host}")
+                                currentUrl = alt
+                                continue
+                            }
                         }
+                        if (attempt >= 5) {
+                            throw java.io.IOException("HTTP $code (stream link rejected - play the video first, then download)")
+                        }
+                        kotlinx.coroutines.delay(400L * attempt)
                     }
-                    if (attempt >= 6) {
-                        tmp.delete()
-                        throw java.io.IOException("HTTP $code (stream link rejected - play the video first, then download)")
-                    }
-                    kotlinx.coroutines.delay(400L * attempt)
+                }
+                if (clen <= 0L && written > 0L && attempt == 0) {
+                    // Unknown length: only finish if the last chunk was short / EOF was signalled.
+                    // openChunk returned 206 with fewer bytes than requested -> break.
+                }
+                val expected = minOf(chunkEnd - chunkStart + 1L, if (clen > 0L) clen - chunkStart else Long.MAX_VALUE)
+                if (written - chunkStart < expected && clen <= 0L) {
+                    // Could be EOF on an un-sized stream; avoid an infinite loop.
+                    val cachedNow = cache.readChunk(cacheKey, idx, -1L)
+                    if (cachedNow != null && written - chunkStart >= cachedNow.size) break
                 }
             }
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
+            if (tmp.length() > 0L) {
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
             }
-            TvLog.add("DOWNLOAD", "ok bytes=$written file=${dest.name}")
-            return@withContext written
+            TvLog.add("DOWNLOAD", "ok bytes=$written cachedReuse=$cacheHits file=${dest.name}")
+            written to cacheHits
+        } catch (e: PausedException) {
+            TvLog.add("DOWNLOAD", "paused bytes=${tmp.length()} file=${dest.name}")
+            throw e
         } catch (e: CancelledException) {
             tmp.delete()
+            throw e }
+        catch (e: Exception) {
+            // Keep .part so the user can resume later (only delete on explicit cancel).
+            TvLog.add("DOWNLOAD", "failed ${e.javaClass.simpleName}: ${e.message?.take(120)} (part kept: ${tmp.length()}B)")
             throw e
         }
     }
 
-    class CancelledException : java.io.IOException("Cancelled")
+    /** Stable destination path for one track of a download. */
+    fun fileFor(repo: LibraryRepository, videoId: String, tierLabel: String, kind: String, url: String): File =
+        repo.fileForDownload(videoId, tierLabel, kind, extFor(url))
+
+    /** Total estimated bytes, cache keys, and resumable destinations for a playable source. */
+    fun planFor(
+        videoId: String,
+        playable: PlayableSource,
+        cache: MediaChunkCache,
+        repo: LibraryRepository,
+        tierLabel: String,
+    ): Plan {
+        val v = playable.videoUrl
+        val a = playable.audioUrl
+        val single = playable.audioOnly || v == null
+        val singleUrl = if (single) (a ?: v) else null
+        return Plan(
+            videoKey = if (!single && v != null) cache.keyFor(v, videoId).orEmpty() else "",
+            audioKey = (if (single) singleUrl else a)?.let { cache.keyFor(it, videoId) }.orEmpty(),
+            totalBytes = listOfNotNull(v, a).sumOf { contentLengthFor(it).coerceAtLeast(0L) },
+            videoPath = if (!single && v != null) fileFor(repo, videoId, tierLabel, "video", v).absolutePath else "",
+            audioPath = fileFor(repo, videoId, tierLabel, "audio", (if (single) singleUrl else a) ?: "").takeIf {
+                (if (single) singleUrl else a) != null
+            }?.absolutePath.orEmpty(),
+        )
+    }
+
+    data class Plan(
+        val videoKey: String,
+        val audioKey: String,
+        val totalBytes: Long,
+        val videoPath: String,
+        val audioPath: String,
+    )
 
     /**
      * Downloads the given playable source. Audio-only sources produce a single audio file; merged
@@ -184,35 +305,47 @@ object MediaDownloader {
     suspend fun download(
         baseClient: OkHttpClient,
         repo: LibraryRepository,
+        cache: MediaChunkCache,
         videoId: String,
         title: String,
         uploader: String,
         playable: PlayableSource,
         tierLabel: String,
-        onProgress: (bytes: Long) -> Unit = {},
-        stop: () -> Boolean = { false },
+        onProgress: (bytes: Long, cachedBytes: Long) -> Unit = { _, _ -> },
+        pause: () -> Boolean = { false },
+        cancel: () -> Boolean = { false },
     ): Result = withContext(Dispatchers.IO) {
         val vUrl = playable.videoUrl
         val aUrl = playable.audioUrl
         if (vUrl == null && aUrl == null) return@withContext Result(false, error = "Nothing to download")
+        val single = playable.audioOnly || (vUrl == null && aUrl != null)
+        val vKey = vUrl?.let { cache.keyFor(it, videoId) }.orEmpty()
+        val aKey = aUrl?.let { cache.keyFor(it, videoId) }.orEmpty()
         var total = 0L
+        var reused = 0L
         var videoFile: File? = null
         var audioFile: File? = null
         try {
-            if (playable.audioOnly || (vUrl == null && aUrl != null)) {
+            if (single) {
                 val url = (aUrl ?: vUrl)!!
-                val f = repo.newFileFor(videoId, "audio", extFor(url))
-                total += fetchToFile(baseClient, url, f, { onProgress(total + it) }, stop)
+                val f = fileFor(repo, videoId, tierLabel, "audio", url)
+                val (b, c) = fetchToFile(baseClient, cache, aKey, url, f,
+                    { n, ch -> onProgress(n, ch) }, pause, cancel)
+                total += b; reused += c
                 audioFile = f
             } else {
                 if (vUrl != null) {
-                    val f = repo.newFileFor(videoId, "video", extFor(vUrl))
-                    total += fetchToFile(baseClient, vUrl, f, { onProgress(total + it) }, stop)
+                    val f = fileFor(repo, videoId, tierLabel, "video", vUrl)
+                    val (b, c) = fetchToFile(baseClient, cache, vKey, vUrl, f,
+                        { n, ch -> onProgress(n, ch) }, pause, cancel)
+                    total += b; reused += c
                     videoFile = f
                 }
                 if (aUrl != null) {
-                    val f = repo.newFileFor(videoId, "audio", extFor(aUrl))
-                    total += fetchToFile(baseClient, aUrl, f, { onProgress(total + it) }, stop)
+                    val f = fileFor(repo, videoId, tierLabel, "audio", aUrl)
+                    val (b, c) = fetchToFile(baseClient, cache, aKey, aUrl, f,
+                        { n, ch -> onProgress(total + n, reused + ch) }, pause, cancel)
+                    total += b; reused += c
                     audioFile = f
                 }
             }
@@ -229,17 +362,31 @@ object MediaDownloader {
                 audioFile = if (videoFile != null) (audioFile?.absolutePath ?: "") else "",
             )
             repo.addDownload(item)
-            TvLog.add("DOWNLOAD", "saved '${title.take(30)}' bytes=$total files=${listOfNotNull(videoFile, audioFile).joinToString(",") { it.name }}")
-            Result(true, item = item, bytes = total)
+            TvLog.add("DOWNLOAD", "saved '${title.take(30)}' bytes=$total cacheReused=$reused")
+            Result(true, item = item, bytes = total, cachedBytes = reused,
+                videoFile = videoFile?.absolutePath.orEmpty(), audioFile = audioFile?.absolutePath.orEmpty())
+        } catch (e: PausedException) {
+            Result(false, paused = true,
+                bytes = listOfNotNull(videoFile, audioFile).sumOf { partFor(it).length() },
+                videoFile = videoFile?.absolutePath.orEmpty(), audioFile = audioFile?.absolutePath.orEmpty())
         } catch (e: CancelledException) {
-            videoFile?.delete(); audioFile?.delete()
+            listOfNotNull(videoFile, audioFile).forEach { partFor(it).delete() }
             Result(false, error = "Cancelled", cancelled = true)
         } catch (e: Exception) {
-            videoFile?.delete(); audioFile?.delete()
             TvLog.add("DOWNLOAD", "failed ${e.javaClass.simpleName}: ${e.message?.take(120)}")
-            Result(false, error = e.message ?: e.javaClass.simpleName)
+            Result(false, error = e.message ?: e.javaClass.simpleName,
+                bytes = listOfNotNull(videoFile, audioFile).sumOf { partFor(it).length() },
+                videoFile = videoFile?.absolutePath.orEmpty(), audioFile = audioFile?.absolutePath.orEmpty())
         }
     }
 
+    fun partFileFor(destPath: String): File = partFor(File(destPath))
     fun isAudioFile(item: LibraryItem): Boolean = item.isAudio
+}
+
+private object RandomAccessFileCompat {
+    fun truncate(f: File, length: Long) {
+        if (length <= 0L) { f.writeBytes(ByteArray(0)); return }
+        java.io.RandomAccessFile(f, "rw").use { it.setLength(length) }
+    }
 }

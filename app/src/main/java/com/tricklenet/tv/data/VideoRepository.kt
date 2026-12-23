@@ -268,19 +268,24 @@ class TricklenetPlaybackDataSourceFactory(
     private val context: Context,
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
-    private val refreshUrl: ((String) -> String?)? = null
+    private val refreshUrl: ((String) -> String?)? = null,
+    private val cache: MediaChunkCache? = null,
+    private val keyHint: () -> String? = { null },
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = SwitchingDataSource(context, client, extraHeaders, refreshUrl)
+    override fun createDataSource(): DataSource = SwitchingDataSource(context, client, extraHeaders, refreshUrl, cache, keyHint)
 }
 
 private class SwitchingDataSource(
     context: Context,
     client: OkHttpClient,
     extraHeaders: Map<String, String>,
-    refreshUrl: ((String) -> String?)? = null
+    refreshUrl: ((String) -> String?)? = null,
+    cache: MediaChunkCache? = null,
+    keyHint: () -> String? = { null },
 ) : DataSource {
     private var active: DataSource? = null
-    private val http = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    private val rawHttp = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    private val http: DataSource = if (cache != null) CachedStreamDataSource(rawHttp, cache, keyHint) else rawHttp
     private val local = DefaultDataSource(context, false)
     private val peer = PeerVideoDataSource()
 
@@ -555,6 +560,9 @@ data class CaptionTrack(val code: String, val label: String, val url: String)
 data class SearchEntry(val query: String, val mode: SearchMode, val at: Long = System.currentTimeMillis())
 
 class VideoRepository(private val context: Context) {
+    /** Persistent byte-range cache shared by playback and downloads (saves mobile data). */
+    val chunkCache = MediaChunkCache(context)
+
     fun mediaDataSourceFactory(): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
         context,
         mediaClient,
@@ -562,7 +570,9 @@ class VideoRepository(private val context: Context) {
             "User-Agent" to STREAM_USER_AGENT,
             "Referer" to "https://www.youtube.com/"
         ),
-        refreshUrl = { oldUrl -> refreshSignedUrl(oldUrl) }
+        refreshUrl = { oldUrl -> refreshSignedUrl(oldUrl) },
+        cache = chunkCache,
+        keyHint = { currentVideoId }
     )
 
     // --- 403 recovery: remember what is currently playing so a stale/expired signed URL can be re-resolved ---
@@ -576,6 +586,35 @@ class VideoRepository(private val context: Context) {
     @Volatile private var freshPlayableForId: Pair<String, PlayableSource>? = null
     /** Hosts that already 403'd for the current playback; avoid returning them again. */
     private val badHostsForPlayback = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun isCurrentVideo(videoId: String): Boolean = currentVideoId == videoId
+
+    /** Re-resolve fresh verified streams for a background download whose signed URL expired. */
+    fun reResolveForVideo(videoId: String, old: PlayableSource): PlayableSource? {
+        val profile = activeProfile ?: runBlocking { currentProfile() }
+        cachedCandidates = null
+        return try {
+            for (c in collectCandidates(videoId, profile)) {
+                val wantVideo = !old.audioOnly && old.videoUrl != null
+                val wantAudio = old.audioOnly || old.audioUrl != null || c.playable.isMerged
+                var v: String? = null
+                var a: String? = null
+                if (wantVideo) for (u in c.video) { v = probePlayableUrl(u); if (v != null) break }
+                if (wantAudio) for (u in c.audio) { a = probePlayableUrl(u); if (a != null) break }
+                if (wantVideo && v == null) continue
+                if (wantAudio && a == null) continue
+                return when {
+                    old.audioOnly || v == null -> PlayableSource(null, a, audioOnly = true, label = "Audio")
+                    a != null -> PlayableSource(v, a, false, true, c.playable.label)
+                    else -> PlayableSource(v, null, false, false, c.playable.label)
+                }
+            }
+            null
+        } catch (e: Exception) {
+            TvLog.add("DOWNLOAD", "reResolve failed: ${e.message?.take(80)}")
+            null
+        }
+    }
 
     fun rememberPlayback(videoId: String?, playable: PlayableSource?, profile: ContentProfile?) {
         currentVideoId = videoId

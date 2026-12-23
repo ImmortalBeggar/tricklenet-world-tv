@@ -2,7 +2,14 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.28 debug features
+## Current v1.0.29 debug features
+- **📥 Proper download manager (Downloads tab)**: pause / resume / cancel / retry / dismiss, one transfer at a time to protect a 10–20 kbps link, persistent job queue and `.part` byte-range resume across restarts
+- **No more redownloading played data**: playback and downloads share a persistent 256 KB byte-range `MediaChunkCache` — bytes already buffered while watching are reused with zero network traffic ("♻️ N from cache"), and downloaded chunks are immediately available to playback
+- **▶ Play partial downloads**: paused/failed jobs can be played from the `.part` files already on device; finished downloads still play offline from Library without re-downloading
+- Mid-stream 403 on a background download refreshes the signed URL and resumes without throwing away partial progress
+- Cache stats + Clear cache button (keeps finished Library downloads)
+
+## v1.0.28 debug features
 - Seek/progress bar in Now Playing (elapsed/total, scrub-to-seek, buffered hint) + `-15s/+15s` quick seek buttons (works in audio mode too)
 - Playback notification now includes `-15s / Play-Pause / +15s` actions and current position
 - Video length shown in now-playing details; "Estimate size" button probes the resolved stream (Content-Length/range) before download
@@ -47,7 +54,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.28.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.29.apk`
 
 ## Build
 ```bash
