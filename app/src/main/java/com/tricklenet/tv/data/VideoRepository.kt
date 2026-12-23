@@ -1808,7 +1808,8 @@ class VideoRepository(private val context: Context) {
         val contentType: String,
         val contentLength: Long,
         val finalHost: String,
-        val error: String = ""
+        val error: String = "",
+        val acceptRanges: String = ""
     )
 
     suspend fun probeUrl(url: String): ProbeResult = withContext(Dispatchers.IO) {
@@ -1827,13 +1828,16 @@ class VideoRepository(private val context: Context) {
                 val loc = resp.header("Location", "") ?: ""
                 val locHost = runCatching { Uri.parse(loc).host ?: "" }.getOrNull().orEmpty()
                 val errMsg = listOf(body.replace("\n"," ").take(120), if (loc.isNotBlank()) "locHost=$locHost" else "").filter { it.isNotBlank() }.joinToString(" | ")
+                val contentRange = resp.header("Content-Range", "") ?: ""
+                val totalLen = Regex("""/(\\d+)""").find(contentRange)?.groupValues?.get(1)?.toLongOrNull()
                 val r = ProbeResult(
                     ok = resp.isSuccessful,
                     httpCode = resp.code,
                     contentType = resp.header("Content-Type", "") ?: "",
-                    contentLength = resp.body?.contentLength() ?: -1L,
+                    contentLength = totalLen ?: (resp.body?.contentLength() ?: -1L),
                     finalHost = resp.request.url.host,
-                    error = errMsg.take(180)
+                    error = errMsg.take(180),
+                    acceptRanges = resp.header("Accept-Ranges", "") ?: ""
                 )
                 TvLog.add("PROBE", "http=${r.httpCode} type=${r.contentType} len=${r.contentLength} host=${r.finalHost} locHost=$locHost err=${body.replace("\n"," ").take(80)} hasN=${url.contains("&n=")} ip=${runCatching { Uri.parse(url).getQueryParameter("ip")?.take(18) }.getOrNull()}")
                 r

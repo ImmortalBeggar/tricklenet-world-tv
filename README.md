@@ -2,6 +2,12 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
+## Current v1.0.28 debug features
+- Seek/progress bar in Now Playing (elapsed/total, scrub-to-seek, buffered hint) + `-15s/+15s` quick seek buttons (works in audio mode too)
+- Playback notification now includes `-15s / Play-Pause / +15s` actions and current position
+- Video length shown in now-playing details; "Estimate size" button probes the resolved stream (Content-Length/range) before download
+- Portrait fullscreen fix: fullscreen orientation follows video aspect (portrait videos no longer forced to landscape) and default resize is FIT (no stretch) with a Fill toggle
+
 ## Current v1.0.27 debug features
 - Direct Piped/Invidious search + playback (normal mode)
 - **Merged adaptive playback**: normal mode merges the best *video-only* + *audio-only* adaptive streams (so video no longer becomes “audio only” on real links)
@@ -41,7 +47,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.27.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.28.apk`
 
 ## Build
 ```bash

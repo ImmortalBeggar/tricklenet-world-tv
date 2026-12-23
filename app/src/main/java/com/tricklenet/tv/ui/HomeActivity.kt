@@ -13,6 +13,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -88,6 +90,8 @@ private const val TTS_ACTION_PAUSE_RESUME = "com.tricklenet.tv.action.TTS_PAUSE_
 private const val TTS_ACTION_STOP = "com.tricklenet.tv.action.TTS_STOP"
 private const val TTS_ACTION_BACK = "com.tricklenet.tv.action.TTS_BACK"
 private const val TTS_ACTION_FORWARD = "com.tricklenet.tv.action.TTS_FORWARD"
+private const val TV_ACTION_BACK_15 = "com.tricklenet.tv.action.BACK_15"
+private const val TV_ACTION_FORWARD_15 = "com.tricklenet.tv.action.FORWARD_15"
 
 class HomeActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
@@ -95,6 +99,9 @@ class HomeActivity : ComponentActivity() {
     private val playerStatus = mutableStateOf("")
     private val isPlayingState = mutableStateOf(false)
     private val isFullscreenState = mutableStateOf(false)
+    private val fullscreenFillState = mutableStateOf(false)
+    private val videoWidthState = mutableIntStateOf(0)
+    private val videoHeightState = mutableIntStateOf(0)
     private var playbackFailed = false
     private var autoRetryCount = 0
     private var nowTitle: String = "Tricklenet World TV"
@@ -106,6 +113,15 @@ class HomeActivity : ComponentActivity() {
     private var ttsPaused: Boolean = false
     private val ttsStatus = mutableStateOf("TTS idle")
     private val ttsActive = mutableStateOf(false)
+    private val notifTickHandler = Handler(Looper.getMainLooper())
+    private val notifTick = object : Runnable {
+        override fun run() {
+            if (player?.isPlaying == true) {
+                updatePlaybackNotification(true)
+                notifTickHandler.postDelayed(this, 1_000L)
+            }
+        }
+    }
 
     private val notifActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -121,6 +137,8 @@ class HomeActivity : ComponentActivity() {
                     isPlayingState.value = false
                     playerStatus.value = "Stopped"
                 }
+                TV_ACTION_BACK_15 -> seekByMs(-15_000)
+                TV_ACTION_FORWARD_15 -> seekByMs(15_000)
                 TTS_ACTION_PAUSE_RESUME -> if (ttsPaused) resumeTts() else pauseTts()
                 TTS_ACTION_STOP -> stopTts()
                 TTS_ACTION_BACK -> ttsBack15s()
@@ -147,6 +165,7 @@ class HomeActivity : ComponentActivity() {
         }
         val filter = IntentFilter().apply {
             addAction(TV_ACTION_PLAY_PAUSE); addAction(TV_ACTION_STOP)
+            addAction(TV_ACTION_BACK_15); addAction(TV_ACTION_FORWARD_15)
             addAction(TTS_ACTION_PAUSE_RESUME); addAction(TTS_ACTION_STOP); addAction(TTS_ACTION_BACK); addAction(TTS_ACTION_FORWARD)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(notifActionReceiver, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(notifActionReceiver, filter)
@@ -215,8 +234,21 @@ class HomeActivity : ComponentActivity() {
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isPlayingState.value = isPlaying
-                if (isPlaying) playerStatus.value = "Playing"
+                if (isPlaying) {
+                    playerStatus.value = "Playing"
+                    notifTickHandler.removeCallbacks(notifTick)
+                    notifTickHandler.post(notifTick)
+                } else {
+                    notifTickHandler.removeCallbacks(notifTick)
+                }
                 updatePlaybackNotification(isPlaying)
+            }
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                videoWidthState.intValue = videoSize.width
+                videoHeightState.intValue = videoSize.height
+                if (isFullscreenState.value) {
+                    requestedOrientation = preferredFullscreenOrientation()
+                }
             }
         })
 
@@ -706,6 +738,8 @@ class HomeActivity : ComponentActivity() {
                                 downloadBusy = downloadBusy,
                                 downloadProgress = downloadProgress,
                                 onDownload = { startDownload() },
+                                lastResolvedUrl = lastResolvedUrl,
+                                repo = repo,
                                 recents = recents,
                                 onPlay = { playItem(it) }
                             )
@@ -836,6 +870,7 @@ class HomeActivity : ComponentActivity() {
                 // True fullscreen: drawn at the Activity root, outside the Scaffold padding/bars,
                 // so the video really fills the whole display. Video is stretched with RESIZE_MODE_FILL.
                 if (isFs) {
+                    val fsFill = fullscreenFillState.value
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                         AndroidView(
                             factory = { c ->
@@ -843,28 +878,41 @@ class HomeActivity : ComponentActivity() {
                                     this.player = exo
                                     useController = true
                                     keepScreenOn = true
-                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                    resizeMode = if (fsFill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     setFullscreenButtonClickListener { setFullscreen(false) }
                                 }
                             },
                             update = { v ->
                                 v.player = exo
-                                v.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                v.resizeMode = if (fsFill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                             },
                             modifier = Modifier.fillMaxSize()
                         )
-                        Text(
-                            "⤡ Exit fullscreen",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(12.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(Color(0xAA000000))
-                                .clickable { setFullscreen(false) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                        Row(
+                            modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                if (fsFill) "Fit" else "Fill",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color(0xAA000000))
+                                    .clickable { toggleFullscreenFill() }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                            Text(
+                                "⤡ Exit fullscreen",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color(0xAA000000))
+                                    .clickable { setFullscreen(false) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
                 }
               }
@@ -883,16 +931,25 @@ class HomeActivity : ComponentActivity() {
         }
     }
 
+    private fun preferredFullscreenOrientation(): Int {
+        val w = videoWidthState.intValue
+        val h = videoHeightState.intValue
+        return when {
+            w > 0 && h > 0 && h > w -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            w > 0 && h > 0 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
+    }
+
     private fun setFullscreen(fullscreen: Boolean) {
         if (isFullscreenState.value == fullscreen) return
         isFullscreenState.value = fullscreen
         applySystemBars(fullscreen)
-        if (fullscreen) {
-            // Landscape makes a 16:9 video fill the phone screen.
-            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+        requestedOrientation = if (fullscreen) preferredFullscreenOrientation() else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private fun toggleFullscreenFill() {
+        fullscreenFillState.value = !fullscreenFillState.value
     }
 
     private fun setFullscreenNoLock(fullscreen: Boolean) {
@@ -976,6 +1033,8 @@ private fun HomeTab(
     downloadBusy: Boolean,
     downloadProgress: String,
     onDownload: () -> Unit,
+    lastResolvedUrl: String,
+    repo: VideoRepository,
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
 ) {
@@ -1083,7 +1142,9 @@ private fun HomeTab(
                         AssistChip(onClick = {}, label = { Text(if (playerPlaying) "● Playing" else "● Paused/Ready") })
                         AssistChip(onClick = {}, label = { Text(if (audioOnly) "Audio-only" else "Video") })
                     }
+                    PlaybackSeekBar(exo = exo, showPlayer = showPlayer)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition - 15_000L).coerceIn(0L, d)) }, enabled = showPlayer, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("-15s") }
                         Button(
                             onClick = { if (exo.isPlaying) exo.pause() else exo.play() },
                             enabled = showPlayer,
@@ -1095,6 +1156,9 @@ private fun HomeTab(
                             Spacer(Modifier.width(4.dp))
                             Text(if (playerPlaying) "Pause" else "Play", maxLines = 1)
                         }
+                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition + 15_000L).coerceIn(0L, d)) }, enabled = showPlayer, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("+15s") }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
                             onClick = onToggleFavorite,
                             enabled = nowPlaying != null,
@@ -1122,6 +1186,34 @@ private fun HomeTab(
                         ActionPill(if (ttsPaused) "▶️ Resume" else "⏸ Pause", onPauseResumeTts, enabled = ttsActive || ttsPaused)
                         ActionPill("⏩ Forward", onTtsForward, enabled = ttsActive || ttsPaused || transcriptText.isNotBlank())
                         ActionPill("⏹ Stop", onStopReadAloud, enabled = ttsActive || ttsPaused)
+                    }
+                    if (nowPlaying != null) {
+                        val knownDur = nowPlaying.duration.ifBlank { if ((exo.duration.takeIf { it > 0 } ?: 0L) > 0) formatMs(exo.duration) else "" }
+                        val est = remember(lastResolvedUrl, nowPlaying?.id) { mutableStateOf<String?>(null) }
+                        val estBusy = remember(lastResolvedUrl, nowPlaying?.id) { mutableStateOf(false) }
+                        val scopeLocal = rememberCoroutineScope()
+                        val sizeLabel = est.value
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("⏱ Length: ${knownDur.ifBlank { "unknown" }}", fontSize = 12.sp, color = Color(0xFFB8C7DD))
+                            Text("•", fontSize = 12.sp, color = Color(0xFF64748B))
+                            Text("📦 Size: ${sizeLabel ?: "not checked"}", fontSize = 12.sp, color = Color(0xFFB8C7DD), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionPill(if (estBusy.value) "⏳ Estimating..." else "📦 Estimate size", onClick = {
+                                if (lastResolvedUrl.isBlank()) { est.value = "no stream URL yet" ; return@ActionPill }
+                                estBusy.value = true
+                                scopeLocal.launch {
+                                    val p = withContext(Dispatchers.IO) { repo.probeUrl(lastResolvedUrl) }
+                                    val bytes = p.contentLength
+                                    est.value = when {
+                                        bytes > 0 -> formatBytes(bytes) + if (p.acceptRanges.contains("bytes", true)) " (range)" else ""
+                                        p.httpCode > 0 -> "unknown (HTTP ${p.httpCode})"
+                                        else -> "unknown"
+                                    }
+                                    estBusy.value = false
+                                }
+                            }, enabled = !estBusy.value && lastResolvedUrl.isNotBlank())
+                        }
                     }
                     Button(
                         onClick = onDownload,
@@ -1314,9 +1406,72 @@ private fun LibraryTab(
 }
 
 private fun formatBytes(b: Long): String = when {
+    b >= 1_000_000_000 -> "%.2f GB".format(b / 1_000_000_000.0)
     b >= 1_000_000 -> "%.1f MB".format(b / 1_000_000.0)
     b >= 1_000 -> "%.1f KB".format(b / 1_000.0)
     else -> "$b B"
+}
+
+@Composable
+private fun PlaybackSeekBar(exo: ExoPlayer, showPlayer: Boolean) {
+    var pos by remember { mutableLongStateOf(0L) }
+    var dur by remember { mutableLongStateOf(0L) }
+    var buffered by remember { mutableLongStateOf(0L) }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubPos by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(showPlayer, exo) {
+        while (true) {
+            if (showPlayer) {
+                dur = exo.duration.takeIf { it > 0 } ?: 0L
+                buffered = exo.bufferedPosition.coerceAtLeast(0L)
+                if (!scrubbing) pos = exo.currentPosition.coerceAtLeast(0L)
+            } else {
+                pos = 0L; dur = 0L; buffered = 0L
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    val shownPos = if (scrubbing) scrubPos else pos
+    val safeDur = dur.coerceAtLeast(0L)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (safeDur > 0L) {
+            Slider(
+                value = shownPos.coerceIn(0L, safeDur).toFloat(),
+                onValueChange = {
+                    scrubbing = true
+                    scrubPos = it.toLong().coerceIn(0L, safeDur)
+                },
+                onValueChangeFinished = {
+                    exo.seekTo(scrubPos.coerceIn(0L, safeDur))
+                    pos = scrubPos
+                    scrubbing = false
+                },
+                valueRange = 0f..safeDur.toFloat(),
+                enabled = showPlayer
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { 0f },
+                modifier = Modifier.fillMaxWidth().height(4.dp),
+                color = Color(0xFF334155),
+                trackColor = Color(0xFF1E293B),
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(formatMs(shownPos), fontSize = 11.sp, color = Color(0xFFB8C7DD))
+            val right = when {
+                safeDur > 0L -> formatMs(safeDur)
+                showPlayer -> "live/unknown length"
+                else -> "--:--"
+            }
+            Text(right, fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        }
+        if (safeDur > 0L && buffered > 0L) {
+            Text("Buffered ${formatMs(buffered.coerceAtMost(safeDur))}", fontSize = 10.sp, color = Color(0xFF64748B))
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1523,6 +1678,14 @@ private fun SettingsTab(
         } }
         item { Spacer(Modifier.height(16.dp)) }
     }
+}
+
+internal fun formatMs(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val sec = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
 }
 
 @Composable
@@ -1879,6 +2042,15 @@ private fun AboutTab() {
         Toast.makeText(this, "Debug report copied. Paste it here.", Toast.LENGTH_SHORT).show()
     }
 
+    private fun seekByMs(deltaMs: Long) {
+        val p = player ?: return
+        val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
+        p.seekTo(target)
+        TvLog.add("PLAYER", "seek delta=${deltaMs}ms pos=${p.currentPosition} -> $target dur=${p.duration}")
+        updatePlaybackNotification(p.isPlaying)
+    }
+
     private fun createNotifChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -1932,15 +2104,24 @@ private fun AboutTab() {
         val playPausePi = PendingIntent.getBroadcast(this, 11, playPauseIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stopPi = PendingIntent.getBroadcast(this, 12, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val actionIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val backIntent = Intent(TV_ACTION_BACK_15).setPackage(packageName)
+        val backPi = PendingIntent.getBroadcast(this, 6, backIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val fwdIntent = Intent(TV_ACTION_FORWARD_15).setPackage(packageName)
+        val fwdPi = PendingIntent.getBroadcast(this, 7, fwdIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val actionText = if (isPlaying) "Pause" else "Play"
+        val pos = player?.currentPosition ?: 0L
+        val dur = player?.duration?.takeIf { it > 0 } ?: -1L
+        val progressText = if (dur > 0) "${formatMs(pos)} / ${formatMs(dur)}" else formatMs(pos)
         val notif = NotificationCompat.Builder(this, TV_NOTIF_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(nowTitle.ifBlank { "Tricklenet World TV" })
-            .setContentText(nowDetail.ifBlank { if (isPlaying) "Playing" else "Paused" })
+            .setContentText((nowDetail.ifBlank { if (isPlaying) "Playing" else "Paused" }) + " • " + progressText)
             .setSubText(playerStatus.value.take(60))
             .setContentIntent(openPi)
             .setOngoing(isPlaying)
+            .addAction(android.R.drawable.ic_media_rew, "-15s", backPi)
             .addAction(actionIcon, actionText, playPausePi)
+            .addAction(android.R.drawable.ic_media_ff, "+15s", fwdPi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1950,6 +2131,7 @@ private fun AboutTab() {
 
 
     override fun onDestroy() {
+        notifTickHandler.removeCallbacks(notifTick)
         try { unregisterReceiver(notifActionReceiver) } catch (_: Exception) {}
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
