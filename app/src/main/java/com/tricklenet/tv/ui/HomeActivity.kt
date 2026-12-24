@@ -163,7 +163,14 @@ class HomeActivity : ComponentActivity() {
             .build()
         exo.setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
         player = exo
-        tts = TextToSpeech(this) { /* ready later */ }
+        tts = TextToSpeech(this) { status ->
+            // Engine ready: pick up saved voice/pitch/rate and list voices for the TTS settings UI.
+            if (status == TextToSpeech.SUCCESS) {
+                applyTtsParams()
+                refreshTtsVoices()
+                ttsVoicesVersion.value++
+            }
+        }
         createNotifChannel()
         if (Build.VERSION.SDK_INT >= 33) {
             try { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101) } catch (_: Exception) {}
@@ -232,7 +239,12 @@ class HomeActivity : ComponentActivity() {
                 if (!playbackFailed) playerStatus.value = when (state) {
                     Player.STATE_BUFFERING -> "Buffering..."
                     Player.STATE_READY -> if (exo.isPlaying) "Playing" else "Paused / Ready"
-                    Player.STATE_ENDED -> "Playback finished"
+                    Player.STATE_ENDED -> {
+                        if (cruiseActiveState.value) {
+                            cruiseAdvanceState.value++
+                            "🎢 Cruise: next video…"
+                        } else "Playback finished"
+                    }
                     else -> "Player idle"
                 }
                 updatePlaybackNotification(exo.isPlaying)
@@ -273,6 +285,8 @@ class HomeActivity : ComponentActivity() {
             val audioCodec by repo.audioCodec.collectAsState(initial = AudioCodecPref.OPUS_16K)
             val relayUrl by repo.relayUrl.collectAsState(initial = "")
             val companionUrl by repo.companionUrl.collectAsState(initial = "")
+            val ttsSettings by repo.ttsSettings.collectAsState(initial = VideoRepository.TtsSettings())
+            val ttsVoicesRevision = ttsVoicesVersion.intValue
             val favorites by repo.favorites.collectAsState(initial = emptyList())
             val recents by repo.recents.collectAsState(initial = emptyList())
             val history by repo.searchHistory.collectAsState(initial = emptyList())
@@ -290,6 +304,8 @@ class HomeActivity : ComponentActivity() {
             var query by remember { mutableStateOf("") }
             var searchMode by remember { mutableStateOf(SearchMode.NAME) }
             var results by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+            var webPages by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+            var webNote by remember { mutableStateOf("") }
             var loading by remember { mutableStateOf(false) }
             var status by remember { mutableStateOf("Ready. 2G-friendly defaults on.") }
             var nowPlaying by remember { mutableStateOf<VideoItem?>(null) }
@@ -307,6 +323,10 @@ class HomeActivity : ComponentActivity() {
             var transcriptLoading by remember { mutableStateOf(false) }
             var lastPlayable by remember { mutableStateOf<PlayableSource?>(null) }
             var searchAge by remember { mutableStateOf(AgeFilter.ANY) }
+            var cruiseItems by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+            var cruiseStart by remember { mutableStateOf(0) }
+            val cruiseActive by cruiseActiveState
+            val cruiseAdvance by cruiseAdvanceState
 
             fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
 
@@ -344,7 +364,7 @@ class HomeActivity : ComponentActivity() {
                     status = "Resolving streams..."
                     nowPlaying = item
                     showPlayer = true
-                    tab = Tab.HOME
+                    if (!cruiseActiveState.value) tab = Tab.HOME
                     try {
                         val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
                         // Companion mode: never resolve/fetch normal-quality streams on this phone.
@@ -380,7 +400,18 @@ class HomeActivity : ComponentActivity() {
                             loading = false
                             return@launch
                         }
-                        val directUrl = if (item.url.startsWith("http") && !item.url.contains("youtube.com/watch")) item.url else null
+                        val directUrl = if (item.url.startsWith("http") && repo.extractVideoId(item.url) == null) item.url else null
+                        if (directUrl != null) {
+                            // Be honest about plain web links: verify content type before trying to play.
+                            val problem = withContext(Dispatchers.IO) { repo.probeDirectMedia(directUrl) }
+                            if (problem != null) {
+                                status = "Cannot play this link: $problem. Use 'Open in browser' for webpages."
+                                toast("Not a playable video file - open in browser")
+                                showPlayer = false
+                                loading = false
+                                return@launch
+                            }
+                        }
                         val info = if (directUrl != null) {
                             StreamInfo(directUrl, directUrl, item.title)
                         } else {
@@ -392,7 +423,10 @@ class HomeActivity : ComponentActivity() {
                             loading = false
                             return@launch
                         }
-                        val profile = repo.currentProfile()
+                        val profile = if (cruiseActiveState.value) {
+                            // Cruise is a low-data mode: always cap at 144p and skip frames.
+                            repo.currentProfile().copy(resolution = ResolutionMode.P144, frameSkip = FrameSkip.EVERY_2ND)
+                        } else repo.currentProfile()
                         val playable = repo.resolvePlayable(info, profile)
                         val picked = playable.primaryUrl
                         if (picked == null) {
@@ -453,7 +487,7 @@ class HomeActivity : ComponentActivity() {
                             TvLog.add("PLAY", "retrying resolve after 403")
                             try {
                                 val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                                val profile2 = repo.currentProfile()
+                                val profile2 = if (cruiseActiveState.value) repo.currentProfile().copy(resolution = ResolutionMode.P144, frameSkip = FrameSkip.EVERY_2ND) else repo.currentProfile()
                                 val info2 = repo.fetchStreams(vid)
                                 val playable2 = info2?.let { repo.resolvePlayable(it, profile2) }
                                 if (playable2?.primaryUrl != null) {
@@ -523,17 +557,28 @@ class HomeActivity : ComponentActivity() {
                 if (raw.isBlank()) { toast("Enter a search term"); return }
                 scope.launch {
                     loading = true
-                    status = "Searching web for non-YouTube links..."
+                    status = "Searching web for playable video/audio links..."
                     try {
-                        val list = repo.searchWebVideoLinks(raw)
-                        results = list
-                        status = if (list.isEmpty()) "No web video links found." else "Found ${list.size} web links."
-                        if (list.isEmpty()) toast(status)
+                        val res = repo.searchWebVideoLinks(raw)
+                        results = res.playable
+                        webPages = res.pages
+                        webNote = res.message
+                        status = res.message
+                        if (res.playable.isEmpty()) toast(res.message)
                     } catch (e: Exception) {
                         status = "Web search failed: ${e.message?.take(120)}"
                         toast(status)
                     } finally { loading = false }
                 }
+            }
+
+            /** Starts 🎢 Cruise (reels-style) from the current search results, or a history-based starter mix. */
+            fun startCruise() {
+                val pool = results.filter { repo.extractVideoId(it.url) != null }
+                cruiseItems = if (pool.isNotEmpty()) pool.take(20) else emptyList()
+                cruiseStart = 0
+                cruiseAdvanceState.value = 0
+                cruiseActiveState.value = true
             }
 
             fun doSearch(q: String = query) {
@@ -545,6 +590,8 @@ class HomeActivity : ComponentActivity() {
                     try {
                         val r = repo.search(qq, searchMode, searchAge)
                         results = r
+                        webPages = emptyList()
+                        webNote = ""
                         repo.addSearchHistory(qq, searchMode)
                         status = if (r.isEmpty()) "No results. Try another query or mode." else "Found ${r.size} results${if (searchAge != AgeFilter.ANY) " (${searchAge.label})" else ""}."
                         if (r.isEmpty()) toast(status)
@@ -617,7 +664,57 @@ class HomeActivity : ComponentActivity() {
               Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1220))) {
                 val isFs = isFullscreenState.value
                 BackHandler(enabled = isFs) { setFullscreen(false) }
-                if (!isFs) Scaffold(
+                val cruiseOn = cruiseActive
+                BackHandler(enabled = cruiseOn) {
+                    cruiseActiveState.value = false
+                    exo.pause()
+                    cruiseItems = emptyList()
+                    status = "🎢 Cruise exited — playback stopped to save data."
+                }
+                if (cruiseOn && cruiseItems.isNotEmpty()) {
+                    CruiseScreen(
+                        items = cruiseItems,
+                        exo = exo,
+                        playerStatus = playerStatus.value,
+                        isPlaying = isPlayingState.value,
+                        startIndex = cruiseStart,
+                        advanceTick = cruiseAdvance,
+                        onPlayIndex = { idx ->
+                            val it = cruiseItems.getOrNull(idx)
+                            if (it != null && (nowPlaying?.id != it.id || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) playItem(it)
+                        },
+                        onExit = {
+                            cruiseActiveState.value = false
+                            exo.pause()
+                            cruiseItems = emptyList()
+                            status = "🎢 Cruise exited — playback stopped to save data."
+                        }
+                    )
+                } else if (cruiseOn) {
+                    // Opening Cruise without results: load a starter mix from search history/recents.
+                    LaunchedEffect(Unit) {
+                        status = "🎢 Loading Cruise videos…"
+                        val seedQuery = history.firstOrNull()?.query?.takeIf { it.isNotBlank() } ?: "trending"
+                        val list = runCatching { repo.search(seedQuery, SearchMode.NAME, AgeFilter.ANY) }.getOrDefault(emptyList())
+                        if (list.isEmpty()) {
+                            cruiseActiveState.value = false
+                            cruiseItems = emptyList()
+                            toast("🎢 Cruise needs a few videos. Search for a topic first, then tap 🎢 Cruise.")
+                            status = "Cruise: no videos found for \"$seedQuery\"."
+                        } else {
+                            cruiseItems = list.take(20)
+                            cruiseStart = 0
+                            status = "🎢 Cruise ready: ${cruiseItems.size} videos (lowest data, one at a time)."
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("🎢", fontSize = 40.sp)
+                            Text("Loading Cruise videos one at a time…", color = Color(0xFF9FB0C9), fontSize = 13.sp)
+                            OutlinedButton(onClick = { cruiseActiveState.value = false; cruiseItems = emptyList() }) { Text("Cancel") }
+                        }
+                    }
+                } else if (!isFs) Scaffold(
                     topBar = {
                         TopAppBar(
                             title = {
@@ -745,7 +842,8 @@ class HomeActivity : ComponentActivity() {
                                 lastResolvedUrl = lastResolvedUrl,
                                 repo = repo,
                                 recents = recents,
-                                onPlay = { playItem(it) }
+                                onPlay = { playItem(it) },
+                                onStartCruise = { startCruise() }
                             )
                             Tab.SEARCH -> SearchTab(
                                 query = query,
@@ -757,10 +855,17 @@ class HomeActivity : ComponentActivity() {
                                 onSearch = { doSearch() },
                                 onWebSearch = { doWebSearch() },
                                 results = results,
+                                webPages = webPages,
+                                webNote = webNote,
                                 history = history,
                                 onHistoryClick = { query = it.query; searchMode = it.mode; doSearch(it.query) },
                                 onClearHistory = { scope.launch { repo.clearHistory(); toast("History cleared") } },
-                                onPlay = { playItem(it) }
+                                onPlay = { playItem(it) },
+                                onStartCruise = { startCruise() },
+                                onOpenPage = { url ->
+                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                        .onFailure { toast("No browser available to open this link") }
+                                }
                             )
                             Tab.LIBRARY -> LibraryTab(
                                 items = libraryItems,
@@ -832,6 +937,16 @@ class HomeActivity : ComponentActivity() {
                                 onAudioCodec = { scope.launch { repo.setAudioCodec(it) } },
                                 onRelayUrl = { scope.launch { repo.setRelayUrl(it) } },
                                 onCompanionUrl = { scope.launch { repo.setCompanionUrl(it) } },
+                                ttsSettings = ttsSettings,
+                                ttsVoiceLabels = ttsVoiceLabels.toList(),
+                                ttsVoiceNames = ttsVoiceNames.toList(),
+                                ttsVoicesRevision = ttsVoicesRevision,
+                                onTtsPitch = { scope.launch { repo.setTtsPitch(it) } },
+                                onTtsRate = { scope.launch { repo.setTtsRate(it) } },
+                                onTtsVoice = { scope.launch { repo.setTtsVoice(it) } },
+                                onTtsPauseMs = { scope.launch { repo.setTtsPauseMs(it) } },
+                                onTtsChunkChars = { scope.launch { repo.setTtsChunkChars(it) } },
+                                onTtsPreview = { startTts("This is how your reading voice sounds. Short sentences, natural pauses, and a comfortable pace.") },
                                 favorites = favorites,
                                 onPlayFavorite = { playItem(it) },
                             )
@@ -1055,6 +1170,7 @@ private fun HomeTab(
     repo: VideoRepository,
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
+    onStartCruise: () -> Unit,
 ) {
     val context = LocalContext.current
     val dateLabel = remember(nowPlaying?.publishedAt, nowPlaying?.published, infoText?.publishedAt, infoText?.published) {
@@ -1090,7 +1206,13 @@ private fun HomeTab(
     }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Text("Now Playing", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Now Playing", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC), modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = onStartCruise, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                    Text("🎢 Cruise", fontSize = 12.sp)
+                }
+            }
+            Text("Cruise = reels-style swipe flow using the lowest data, one video at a time (no prefetch).", fontSize = 10.sp, color = Color(0xFF64748B))
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
@@ -1504,10 +1626,14 @@ private fun SearchTab(
     onSearch: () -> Unit,
     onWebSearch: () -> Unit,
     results: List<VideoItem>,
+    webPages: List<VideoItem>,
+    webNote: String,
     history: List<SearchEntry>,
     onHistoryClick: (SearchEntry) -> Unit,
     onClearHistory: () -> Unit,
     onPlay: (VideoItem) -> Unit,
+    onOpenPage: (String) -> Unit,
+    onStartCruise: () -> Unit,
 ) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("🔎 Search videos", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC)) }
@@ -1543,7 +1669,15 @@ private fun SearchTab(
             }
         }
         item {
-            Text("Web search is a separate low-data option for non-YouTube links (news/podcasts/sites). Some links may be webpages, not direct playable video files.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            OutlinedButton(onClick = onStartCruise, modifier = Modifier.fillMaxWidth()) {
+                Text("🎢 Cruise (reels-style, lowest data — uses results or recent searches)")
+            }
+        }
+        item {
+            Text("Web search separates real video/audio files and YouTube links (playable) from ordinary webpages (browser only). Webpages are never sent to the player.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        }
+        if (webNote.isNotBlank()) {
+            item { Text(webNote, fontSize = 12.sp, color = Color(0xFFFFD38A)) }
         }
         if (history.isNotEmpty()) {
             item {
@@ -1565,6 +1699,21 @@ private fun SearchTab(
             item { Text("No results yet.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
         } else {
             items(results, key = { it.id + it.url }) { item -> VideoRow(item, onPlay = { onPlay(item) }) }
+        }
+        if (webPages.isNotEmpty()) {
+            item { Text("🌐 Webpages (browser only, not playable here)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF9FB0C9)) }
+            items(webPages, key = { "page:" + it.id }) { page ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { onOpenPage(page.url) }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(page.title, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("🌐 ${page.uploader} • opens in browser (0 playback data)", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+                    }
+                    Text("↗", fontSize = 16.sp, color = Color(0xFF7DD3FC))
+                }
+            }
         }
         item { Spacer(Modifier.height(16.dp)) }
     }
@@ -1595,6 +1744,16 @@ private fun SettingsTab(
     onAudioCodec: (AudioCodecPref) -> Unit,
     onRelayUrl: (String) -> Unit,
     onCompanionUrl: (String) -> Unit,
+    ttsSettings: VideoRepository.TtsSettings,
+    ttsVoiceLabels: List<String>,
+    ttsVoiceNames: List<String>,
+    ttsVoicesRevision: Int,
+    onTtsPitch: (Float) -> Unit,
+    onTtsRate: (Float) -> Unit,
+    onTtsVoice: (String) -> Unit,
+    onTtsPauseMs: (Int) -> Unit,
+    onTtsChunkChars: (Int) -> Unit,
+    onTtsPreview: () -> Unit,
     favorites: List<VideoItem>,
     onPlayFavorite: (VideoItem) -> Unit,
 ) {
@@ -1686,6 +1845,44 @@ private fun SettingsTab(
             }
             Text("Note: dot-matrix/unicode are low-data render modes (audio-first placeholder in this build). Full server-side transform works best with gshell/companion relay.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
             Text("Audio-only mode is the most reliable data-saver now. Background play/PiP is best-effort (PiP on supported Android; audio may continue when screen is off depending on device).", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+        } }
+
+        item { SectionCard("🔊 TTS read-aloud settings (natural pacing)") {
+            Text("Uses your phone's built-in Google/offline TTS engine — these controls tune it.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("Pitch: ${"%.2f".format(ttsSettings.pitch)}  •  Speed: ${"%.2f".format(ttsSettings.rate)}x", fontSize = 12.sp)
+            Text("Pitch (0.5 low – 2.0 high)", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Slider(value = ttsSettings.pitch, onValueChange = onTtsPitch, valueRange = 0.5f..2.0f)
+            Text("Speed (0.5 slow – 2.0 fast)", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Slider(value = ttsSettings.rate, onValueChange = onTtsRate, valueRange = 0.5f..2.0f)
+            Text("Breath pause between sentences: ${ttsSettings.sentencePauseMs} ms", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Slider(
+                value = ttsSettings.sentencePauseMs.toFloat(),
+                onValueChange = { onTtsPauseMs(it.toInt()) },
+                valueRange = 0f..1000f, steps = 9
+            )
+            Text("Max spoken chunk: ${ttsSettings.maxChunkChars} chars (smaller = more pauses, better for unpunctuated captions)", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Slider(
+                value = ttsSettings.maxChunkChars.toFloat(),
+                onValueChange = { onTtsChunkChars(it.toInt()) },
+                valueRange = 140f..700f, steps = 6
+            )
+            Text("Voice", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            if (ttsVoiceLabels.isEmpty()) {
+                Text("Loading voices… (your device TTS engine may not be ready yet)", fontSize = 11.sp, color = Color(0xFFFFD38A))
+            } else {
+                key(ttsVoicesRevision) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        ttsVoiceLabels.forEachIndexed { i, label ->
+                            val name = ttsVoiceNames.getOrElse(i) { "" }
+                            FilterChip(selected = ttsSettings.voiceName == name, onClick = { onTtsVoice(name) }, label = { Text(label, fontSize = 11.sp) })
+                        }
+                    }
+                }
+                Text("⬇️ = installed offline voice (works with no data)  •  ☁️ = network voice (uses data)", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+            }
+            Spacer(Modifier.height(4.dp))
+            Button(onClick = onTtsPreview) { Text("▶ Test voice") }
+            Text("Pacing tip: transcripts without punctuation are automatically split at clauses/words and given a short pause per sentence.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         } }
 
         item { SectionCard("Favorites") {
@@ -1827,6 +2024,10 @@ private fun HelpTab() {
         item { SectionCard("6. Library & Downloads") {
             Text("📚 Library → Downloads lists saved files (size, date, Play offline, Delete). 👀 Watching remembers videos you played so you can re-open them without searching again.")
         } }
+        item { SectionCard("🎢 Cruise & 🔊 TTS") {
+            Text("Cruise (reels-style): play/search something, then tap “🎢 Cruise” on Home or Search. Swipe up for the next video (only one video is loaded at a time). Tap ✖ Exit or press Back to stop and save data.")
+            Text("TTS: tap 🔊 Read aloud on Home, then use ⏪ ⏸ ⏩ ⏹ (also in the notification). Tune pitch, speed, voice and sentence pauses in ⚙️ Modes → 🔊 TTS read-aloud settings.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
+        } }
         item { SectionCard("7. If playback fails") {
             Text("Open 🩺 Doctor. Tap “Probe URL” to test the exact link, “Copy report” to share it, or “Open in VLC” to try another player. A 403 (link expired) is retried automatically by switching server edge or refreshing the link.")
             Text("💡 Tip: switching Wi-Fi ↔ mobile data changes your IP; a fresh Play usually fixes a stubborn 403.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
@@ -1870,7 +2071,13 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.29)") {
+        item { SectionCard("Fixed in this version (1.0.30)") {
+            Text("• 🌐 Web search is honest now: playable video/audio links and YouTube hits are listed separately from ordinary webpages (which open in the browser, never in the player).")
+            Text("• 🔊 Smarter TTS pacing: unpunctuated transcripts are split at clauses/conjunctions/words with a short breath pause per sentence.")
+            Text("• 🎛️ TTS settings in Modes: pitch, speed, voice picker (offline ⬇️ vs network ☁️), sentence pause, max chunk size, and voice test.")
+            Text("• 🎢 Cruise mode: data-safe reels-style swipe flow — only the current video loads, 144p, no prefetch, auto-advance on finish, stops on exit.")
+        } }
+        item { SectionCard("Fixed in 1.0.29") {
             Text("• 📥 Proper Downloads manager: Pause / Resume / Cancel / Retry / Dismiss, one transfer at a time, byte-range resume via .part files, and jobs survive app restarts as Paused.")
             Text("• ♻️ No more double-downloading: playback and Downloads share a persistent 256 KB byte-range cache, so bytes already watched are reused with zero network traffic.")
             Text("• 📺 Play partial downloads from .part files while paused or failed; finished downloads still play offline from Library.")
@@ -1929,38 +2136,131 @@ private fun AboutTab() {
 }
 
 
+    /** Cached TTS settings loaded from DataStore (updated whenever the Settings flows emit). */
+    private var ttsSettings = VideoRepository.TtsSettings()
+    /** Available TTS voices + a mapping from display label to engine voice name. */
+    private val ttsVoiceLabels = mutableListOf<String>()
+    private val ttsVoiceNames = mutableListOf<String>()
+    /** Bumped on every TTS (re)start/seek/stop so delayed "next chunk" runnables can detect staleness. */
+    private var ttsEpoch: Int = 0
+    /** Cruise (reels-style) mode: low-data-only browsing state shared with the player listener. */
+    private val cruiseActiveState = mutableStateOf(false)
+    private val cruiseAdvanceState = mutableIntStateOf(0)
+    /** Bumped whenever the voice list is refreshed, so Compose recomposes the TTS voice chips. */
+    private val ttsVoicesVersion = mutableIntStateOf(0)
+
+    private fun refreshTtsVoices() {
+        val engine = tts ?: return
+        try {
+            val list = engine.voices ?: return
+            val loc = Locale.getDefault()
+            val sorted = list
+                .filter { it.locale.language == loc.language }
+                .sortedWith(compareByDescending<android.speech.tts.Voice> { it.locale.country == loc.country }.thenByDescending { it.quality })
+                .ifEmpty { list.sortedByDescending { it.quality } }
+            ttsVoiceLabels.clear(); ttsVoiceNames.clear()
+            ttsVoiceLabels.add("System default"); ttsVoiceNames.add("")
+            sorted.take(14).forEach { v ->
+                val label = "${v.locale.displayName} • ${v.name.substringAfterLast('#').take(22)}" +
+                    if (v.isNetworkConnectionRequired) " ☁️" else " ⬇️"
+                ttsVoiceLabels.add(label); ttsVoiceNames.add(v.name)
+            }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Splits a transcript into natural, speakable chunks. Unlike the old punctuation-only
+     * splitter, transcripts with little or no punctuation (auto-captions) are also split at
+     * clause words and, as a last resort, at word boundaries, so TTS pauses for breath instead
+     * of rushing the entire text. Each chunk ends with terminal punctuation so the engine
+     * applies natural sentence intonation and a short pause.
+     */
     private fun splitTtsChunks(text: String): List<String> {
-        val cleaned = text.replace(Regex("\\s+"), " ").trim()
+        var cleaned = text.replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "")
+            .replace(Regex("\\[[^\\]]{1,40}\\]|\\([^)]{0,40}\\)"), " ")
+            .replace(Regex("\\s+"), " ").trim()
         if (cleaned.isBlank()) return emptyList()
-        // Smaller chunks so pause/back/forward feels responsive.
-        val sentences = cleaned.split(Regex("(?<=[.!?\\n])\\s+"))
+        // Keep pause lengths consistent with the configured pace (commas already pause a bit).
+        val max = ttsSettings.maxChunkChars.coerceIn(140, 700)
+        // Split on sentence punctuation OR on newlines that survived; keep the punctuation.
+        val rough = Regex("(?<=[.!?…।॥])\\s+").split(cleaned)
+        // Soft break points inside long unpunctuated runs: clause punctuation, conjunctions,
+        // then any whitespace.
+        val softBreak = Regex("(?<=[,;:—–\\-])\\s+")
+
         val out = mutableListOf<String>()
-        var buf = StringBuilder()
-        val max = 700
-        for (s in sentences) {
-            val part = s.trim()
-            if (part.isBlank()) continue
-            if (buf.isEmpty()) buf.append(part)
-            else if (buf.length + 1 + part.length <= max) { buf.append(' '); buf.append(part) }
-            else { out.add(buf.toString()); buf = StringBuilder(part) }
+        fun pushSentence(raw: String) {
+            val s = raw.trim()
+            if (s.isEmpty()) return
+            if (s.length <= max) { out.add(ensureTerminal(s)); return }
+            // Break at clause punctuation first.
+            val clauses = softBreak.split(s).flatMap { it.split(Regex("\\s+(?=(?:and|but|so|because|which|while|then|that|when|if|however|also|plus|or|as)\\b)", RegexOption.IGNORE_CASE)) }
+            val buf = StringBuilder()
+            for (c in clauses) {
+                val part = c.trim()
+                if (part.isEmpty()) continue
+                if (buf.isEmpty()) buf.append(part)
+                else if (buf.length + 1 + part.length <= max) { buf.append(' '); buf.append(part) }
+                else { out.add(ensureTerminal(buf.toString())); buf.setLength(0); buf.append(part) }
+                // Clause itself too long -> split at word boundaries.
+                if (buf.length > max) {
+                    val words = buf.toString().split(' ')
+                    buf.setLength(0)
+                    for (w in words) {
+                        if (buf.length + 1 + w.length > max && buf.isNotEmpty()) { out.add(ensureTerminal(buf.toString())); buf.setLength(0) }
+                        if (buf.isNotEmpty()) buf.append(' ')
+                        buf.append(w)
+                    }
+                }
+            }
+            if (buf.isNotEmpty()) out.add(ensureTerminal(buf.toString()))
         }
-        if (buf.isNotEmpty()) out.add(buf.toString())
+        for (r in rough) pushSentence(r)
         if (out.isEmpty()) {
-            // hard split
             var i = 0
-            while (i < cleaned.length) { val end = minOf(cleaned.length, i + max); out.add(cleaned.substring(i, end)); i = end }
+            while (i < cleaned.length) {
+                var end = minOf(cleaned.length, i + max)
+                if (end < cleaned.length) {
+                    val sp = cleaned.lastIndexOf(' ', end)
+                    if (sp > i + max / 2) end = sp
+                }
+                out.add(ensureTerminal(cleaned.substring(i, end).trim()))
+                i = end
+            }
         }
-        return out
+        return out.filter { it.isNotBlank() }
+    }
+
+    /** Adds a period when a chunk has no terminal punctuation, so the engine pauses naturally. */
+    private fun ensureTerminal(s: String): String {
+        val t = s.trim()
+        if (t.isEmpty()) return t
+        val last = t.last()
+        return if (last in ".!?…।॥\"')]" && t.any { it.isLetter() }) t else "$t."
+    }
+
+    private fun applyTtsParams() {
+        try {
+            val engine = tts ?: return
+            engine.setPitch(ttsSettings.pitch.coerceIn(0.5f, 2.0f))
+            engine.setSpeechRate(ttsSettings.rate.coerceIn(0.5f, 2.0f))
+            val wanted = ttsSettings.voiceName
+            if (wanted.isNotBlank()) {
+                engine.voices?.firstOrNull { it.name == wanted }?.let { v -> engine.voice = v }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun startTts(text: String) {
         val chunks = splitTtsChunks(text)
         if (chunks.isEmpty()) { Toast.makeText(this, "No text to read", Toast.LENGTH_SHORT).show(); return }
+        ttsEpoch++
         ttsChunks = chunks
         ttsIndex = 0
         ttsSpeaking = true
         ttsPaused = false
         try { tts?.language = Locale.getDefault() } catch (_: Exception) {}
+        applyTtsParams()
         ttsStatus.value = "🔊 Reading ${ttsIndex + 1}/${ttsChunks.size}"
         ttsActive.value = true
         updateTtsNotification()
@@ -1979,6 +2279,7 @@ private fun AboutTab() {
         val id = "tv_tts_${ttsIndex}_${System.currentTimeMillis()}"
         val params = Bundle()
         val chunk = ttsChunks[ttsIndex]
+        applyTtsParams()
         ttsStatus.value = if (ttsPaused) "⏸ TTS paused ${ttsIndex + 1}/${ttsChunks.size}" else "🔊 Reading ${ttsIndex + 1}/${ttsChunks.size}"
         ttsActive.value = true
         updateTtsNotification()
@@ -1997,7 +2298,19 @@ private fun AboutTab() {
                 runOnUiThread {
                     if (!ttsSpeaking || ttsPaused) return@runOnUiThread
                     ttsIndex++
-                    if (ttsIndex < ttsChunks.size) speakNextChunk(flush = true) else {
+                    if (ttsIndex < ttsChunks.size) {
+                        // Short breathing pause between chunks (configurable) for natural pacing.
+                        val gap = ttsSettings.sentencePauseMs
+                        if (gap >= 80) {
+                            val myEpoch = ttsEpoch
+                            // Keep ttsSpeaking=true so pause/stop still react during the gap, but
+                            // the runnable refuses to fire if a seek/pause/stop bumped the epoch.
+                            notifTickHandler.postDelayed({
+                                if (myEpoch != ttsEpoch || ttsPaused || ttsIndex >= ttsChunks.size) return@postDelayed
+                                speakNextChunk(flush = true)
+                            }, gap.toLong())
+                        } else speakNextChunk(flush = true)
+                    } else {
                         ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
                         ttsStatus.value = "✅ TTS finished"
                         updateTtsNotification()
@@ -2012,6 +2325,7 @@ private fun AboutTab() {
 
     private fun pauseTts() {
         if (!ttsSpeaking || ttsPaused) return
+        ttsEpoch++
         ttsPaused = true
         ttsSpeaking = false
         try { tts?.stop() } catch (_: Exception) {}
@@ -2022,6 +2336,7 @@ private fun AboutTab() {
     private fun resumeTts() {
         if (ttsChunks.isEmpty()) return
         if (!ttsPaused && ttsSpeaking) return
+        ttsEpoch++
         ttsPaused = false
         ttsSpeaking = true
         if (ttsIndex >= ttsChunks.size) ttsIndex = maxOf(0, ttsChunks.size - 1)
@@ -2032,28 +2347,31 @@ private fun AboutTab() {
 
     private fun ttsBack15s() {
         if (ttsChunks.isEmpty()) return
+        ttsEpoch++
         // chunk-based "back a little" (~one chunk ~= short paragraph). Move back 1 chunk.
         ttsIndex = maxOf(0, ttsIndex - 1)
         ttsStatus.value = "⏪ Back to ${ttsIndex + 1}/${ttsChunks.size}"
         if (ttsPaused) { updateTtsNotification(); return }
-        val wasSpeaking = ttsSpeaking
+        val wasSpeaking = ttsSpeaking || ttsActive.value
         ttsSpeaking = true
         ttsPaused = false
-        if (wasSpeaking || ttsActive.value) speakNextChunk(flush = true) else updateTtsNotification()
+        if (wasSpeaking) speakNextChunk(flush = true) else updateTtsNotification()
     }
 
     private fun ttsForward15s() {
         if (ttsChunks.isEmpty()) return
+        ttsEpoch++
         ttsIndex = minOf(ttsChunks.size - 1, ttsIndex + 1)
         ttsStatus.value = "⏩ Forward to ${ttsIndex + 1}/${ttsChunks.size}"
         if (ttsPaused) { updateTtsNotification(); return }
-        val wasSpeaking = ttsSpeaking
+        val wasSpeaking = ttsSpeaking || ttsActive.value
         ttsSpeaking = true
         ttsPaused = false
-        if (wasSpeaking || ttsActive.value) speakNextChunk(flush = true) else updateTtsNotification()
+        if (wasSpeaking) speakNextChunk(flush = true) else updateTtsNotification()
     }
 
     private fun stopTts() {
+        ttsEpoch++
         ttsSpeaking = false
         ttsPaused = false
         ttsActive.value = false

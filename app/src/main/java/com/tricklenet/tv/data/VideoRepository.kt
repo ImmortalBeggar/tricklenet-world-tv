@@ -1120,6 +1120,11 @@ class VideoRepository(private val context: Context) {
     private val audioCodecKey = stringPreferencesKey("audio_codec")
     private val relayUrlKey = stringPreferencesKey("relay_url")
     private val companionUrlKey = stringPreferencesKey("companion_url")
+    private val ttsPitchKey = floatPreferencesKey("tts_pitch")
+    private val ttsRateKey = floatPreferencesKey("tts_rate")
+    private val ttsVoiceKey = stringPreferencesKey("tts_voice")
+    private val ttsPauseKey = intPreferencesKey("tts_pause_ms")
+    private val ttsChunkKey = intPreferencesKey("tts_chunk_chars")
     private val recentsKey = stringPreferencesKey("recents_json")
     private val favoritesKey = stringPreferencesKey("favorites_json")
     private val historyKey = stringPreferencesKey("search_history_json")
@@ -1148,6 +1153,24 @@ class VideoRepository(private val context: Context) {
     val relayUrl: Flow<String> = context.videoDataStore.data.map { it[relayUrlKey] ?: "" }
     val companionUrl: Flow<String> = context.videoDataStore.data.map { it[companionUrlKey] ?: "" }
 
+    /** TTS settings: pitch, rate, preferred voice name ("" = system default), pause between sentences, max chunk chars. */
+    data class TtsSettings(
+        val pitch: Float = 1.0f,
+        val rate: Float = 1.0f,
+        val voiceName: String = "",
+        val sentencePauseMs: Int = 220,
+        val maxChunkChars: Int = 320,
+    )
+    val ttsSettings: Flow<TtsSettings> = context.videoDataStore.data.map { p ->
+        TtsSettings(
+            pitch = p[ttsPitchKey] ?: 1.0f,
+            rate = p[ttsRateKey] ?: 1.0f,
+            voiceName = p[ttsVoiceKey] ?: "",
+            sentencePauseMs = p[ttsPauseKey] ?: 220,
+            maxChunkChars = p[ttsChunkKey] ?: 320,
+        )
+    }
+
     val favorites: Flow<List<VideoItem>> = context.videoDataStore.data.map { prefs ->
         parseVideoList(prefs[favoritesKey] ?: "[]")
     }
@@ -1171,6 +1194,11 @@ class VideoRepository(private val context: Context) {
     suspend fun setAudioCodec(v: AudioCodecPref) = context.videoDataStore.edit { it[audioCodecKey] = v.name }
     suspend fun setRelayUrl(v: String) = context.videoDataStore.edit { it[relayUrlKey] = v.trim() }
     suspend fun setCompanionUrl(v: String) = context.videoDataStore.edit { it[companionUrlKey] = v.trim() }
+    suspend fun setTtsPitch(v: Float) = context.videoDataStore.edit { it[ttsPitchKey] = v.coerceIn(0.5f, 2.0f) }
+    suspend fun setTtsRate(v: Float) = context.videoDataStore.edit { it[ttsRateKey] = v.coerceIn(0.5f, 2.0f) }
+    suspend fun setTtsVoice(name: String) = context.videoDataStore.edit { it[ttsVoiceKey] = name }
+    suspend fun setTtsPauseMs(ms: Int) = context.videoDataStore.edit { it[ttsPauseKey] = ms.coerceIn(0, 1200) }
+    suspend fun setTtsChunkChars(chars: Int) = context.videoDataStore.edit { it[ttsChunkKey] = chars.coerceIn(140, 700) }
 
     suspend fun applyPreset(name: String) {
         val p = when (name) {
@@ -2160,10 +2188,21 @@ class VideoRepository(private val context: Context) {
         }
     }
 
-    suspend fun searchWebVideoLinks(query: String): List<VideoItem> = withContext(Dispatchers.IO) {
+    /**
+     * Honest web search: classifies results into actually playable links (direct media files or
+     * YouTube links) and ordinary webpages that can only be opened in a browser. Previously every
+     * search hit was returned as a "video" and failed with a confusing playback error.
+     */
+    data class WebSearchResult(
+        val playable: List<VideoItem> = emptyList(),
+        val pages: List<VideoItem> = emptyList(),
+        val message: String = "",
+    )
+
+    suspend fun searchWebVideoLinks(query: String): WebSearchResult = withContext(Dispatchers.IO) {
         val q = query.trim()
-        if (q.isBlank()) return@withContext emptyList()
-        val url = "https://duckduckgo.com/html/?q=" + URLEncoder.encode("$q video", "UTF-8")
+        if (q.isBlank()) return@withContext WebSearchResult()
+        val url = "https://duckduckgo.com/html/?q=" + URLEncoder.encode("$q video mp4", "UTF-8")
         val req = Request.Builder().url(url)
             .header("User-Agent", "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -2172,25 +2211,71 @@ class VideoRepository(private val context: Context) {
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 TvLog.add("WEB", "ddg http=${resp.code} len=${body.length}")
-                if (!resp.isSuccessful) return@withContext emptyList()
-                val items = mutableListOf<VideoItem>()
+                if (!resp.isSuccessful) {
+                    return@withContext WebSearchResult(message = "Web search returned HTTP ${resp.code}. Try again later or use normal search.")
+                }
+                val playable = mutableListOf<VideoItem>()
+                val pages = mutableListOf<VideoItem>()
+                val seen = HashSet<String>()
                 val rx = Regex("class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", RegexOption.IGNORE_CASE)
                 for (m in rx.findAll(body)) {
-                    var href = m.groupValues[1]
+                    var href = m.groupValues[1].replace("&amp;", "&")
                     val title = cleanText(m.groupValues[2]).ifBlank { continue }
                     val uddg = Regex("[?&]uddg=([^&]+)").find(href)?.groupValues?.get(1)
                     if (uddg != null) href = java.net.URLDecoder.decode(uddg, "UTF-8")
-                    if (!href.startsWith("http")) continue
-                    if (href.contains("youtube.com/watch") || href.contains("youtu.be/")) continue
+                    if (!href.startsWith("http") || !seen.add(href)) continue
                     val host = runCatching { Uri.parse(href).host ?: "" }.getOrDefault("")
-                    items.add(VideoItem(id = href, title = title, uploader = host, duration = "web", thumbnailUrl = null, url = href, views = host))
-                    if (items.size >= 20) break
+                    val ytId = extractVideoId(href)
+                    if (ytId != null) {
+                        playable.add(VideoItem(id = ytId, title = title, uploader = host, duration = "YouTube", thumbnailUrl = null, url = "/watch?v=$ytId", views = "YouTube link"))
+                    } else if (isDirectMediaUrl(href)) {
+                        playable.add(VideoItem(id = href, title = title, uploader = host, duration = "direct", thumbnailUrl = null, url = href, views = host))
+                    } else {
+                        pages.add(VideoItem(id = href, title = title, uploader = host, duration = "webpage", thumbnailUrl = null, url = href, views = host))
+                    }
                 }
-                return@withContext items
+                val msg = when {
+                    playable.isEmpty() && pages.isEmpty() -> "No web results found for \"$q\"."
+                    playable.isEmpty() -> "No direct video/audio files found (${pages.size} webpages only). Open a webpage below in your browser, or try normal YouTube search."
+                    else -> "${playable.size} playable link(s) found; ${pages.size} webpage(s) are browser-only (listed below)."
+                }
+                TvLog.add("WEB", "classified playable=${playable.size} pages=${pages.size}")
+                return@withContext WebSearchResult(playable.take(15), pages.take(8), msg)
             }
         } catch (e: Exception) {
             TvLog.add("WEB", "search failed: ${e.javaClass.simpleName} ${e.message?.take(120)}")
-            emptyList()
+            return@withContext WebSearchResult(message = "Web search failed: ${e.message?.take(100) ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** True only when the URL path looks like an actual audio/video file (not an HTML page). */
+    private fun isDirectMediaUrl(url: String): Boolean {
+        val path = runCatching { Uri.parse(url).path ?: "" }.getOrDefault("").lowercase()
+        return listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
+            .any { path.endsWith(it) }
+    }
+
+    /**
+     * Tiny (~1 byte) probe before playing a direct web link. Returns null if it looks like
+     * playable audio/video, otherwise a short honest reason for refusing to play it.
+     */
+    suspend fun probeDirectMedia(url: String): String? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url)
+            .header("Range", "bytes=0-0")
+            .header("User-Agent", "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0")
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
+                if (!resp.isSuccessful && resp.code != 206) return@withContext "HTTP ${resp.code}"
+                if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
+                    return@withContext "this is a webpage ($ct), not a video file"
+                }
+                if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
+                else "unsupported content type ($ct)"
+            }
+        } catch (e: Exception) {
+            "could not check link (${e.message?.take(60) ?: e.javaClass.simpleName})"
         }
     }
 
