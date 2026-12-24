@@ -18,8 +18,8 @@ android {
         applicationId = "com.tricklenet.tv"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30
-        versionName = "1.0.30-debug"
+        versionCode = 31
+        versionName = "1.0.31-debug"
     }
 
     signingConfigs {

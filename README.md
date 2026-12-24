@@ -2,7 +2,13 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.30 debug features
+## Current v1.0.31 debug features
+- **🛠️ Critical fixes**: TTS settings apply immediately; Cruise fully stops playback on exit (no leftover audio/data) and mounts a `PlayerView` only on the settled page; unreachable fullscreen branch removed; direct-media probe retries a plain GET after HTTP 416; Companion saves the full `tricklenet://companion?host=...&port=...&secret=...&tier=...` invite; TTS requests/releases audio focus and auto-pauses when focus is lost
+- **📚 Cleaner 5-tab navigation**: Home / Search / Library / Companion / Modes — Downloads moved into **Library → ⬇️ Active** with a live badge on the Library icon and a "📥 Full manager" view; the top-bar data-saver pill is tappable and jumps to Modes
+- **🎢 Cruise polish**: tap the video to play/pause, thin playback progress bar, dismissible "⏭ Next video in 2s… (Cancel)" banner before auto-advance
+- **🏷️ Search result clarity**: YouTube vs Direct File badge plus an estimated 2G (16 kbps) data footprint when duration is known
+
+## v1.0.30 debug features
 - **🌐 Honest web search**: results are classified into real playable links (direct MP4/MP3/etc. or YouTube) vs. browser-only webpages; webpages open in the browser and are never sent to the player (with an explicit "not a playable video file" message if you try)
 - **🔊 Smarter TTS pacing**: transcripts with little/no punctuation are split at sentence punctuation, clauses, conjunctions and word boundaries; each chunk gets natural terminal punctuation and a configurable breath pause between sentences
 - **🎛️ TTS control settings** (Modes → TTS read-aloud settings): pitch, speed, voice picker (offline ⬇️ vs network ☁️ voices), sentence pause length, max chunk size, and a "▶ Test voice" preview
@@ -60,7 +66,7 @@
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable debug APK
-- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.30.apk`
+- Copy to phone downloads: `/sdcard/Download/TricklenetWorldTV-debug-1.0.31.apk`
 
 ## Build
 ```bash

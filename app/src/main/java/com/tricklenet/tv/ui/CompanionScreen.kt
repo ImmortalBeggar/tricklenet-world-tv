@@ -136,14 +136,15 @@ fun CompanionTab(
                     val parsed = CompanionWire.parseInvite(txt)
                     if (parsed != null) {
                         addr = parsed.first; port = parsed.second; code = parsed.third
-                        onCompanionUrl("tricklenet://companion?host=${parsed.first}&port=${parsed.second}&secret=${parsed.third}")
+                        onCompanionUrl(CompanionWire.inviteUri(parsed.first, parsed.second.toIntOrNull() ?: CompanionWire.PORT, parsed.third, tierId))
                         onToast("Invite pasted")
                     } else onToast("Clipboard has no Companion invite")
                 }) { Text("📋 Paste invite") }
                 OutlinedButton(onClick = {
-                    val base = if (addr.isBlank()) "" else "http://$addr:${port.ifBlank { CompanionWire.PORT.toString() }}/"
-                    onCompanionUrl(base)
-                    onToast("Saved address")
+                    val p = port.toIntOrNull() ?: CompanionWire.PORT
+                    val inv = CompanionWire.inviteUri(addr.trim(), p, code.trim(), tierId)
+                    onCompanionUrl(inv)
+                    onToast("Saved Companion invite")
                 }) { Text("💾 Save") }
             }
             Text("Tip: both phones on the same hotspot/Wi-Fi, or Tailscale VPN (100.x.y.z), or a port-forward. HTTP not required — this app talks its own small TCP protocol.", fontSize = 11.sp, color = Color(0xFF9FB0C9))

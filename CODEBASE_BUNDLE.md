@@ -1,6 +1,6 @@
 # Tricklenet World TV — CODEBASE_BUNDLE.md
 
-Single plain-text review bundle for `com.tricklenet.tv` (v1.0.30-debug, versionCode 30).
+Single plain-text review bundle for `com.tricklenet.tv` (v1.0.31-debug, versionCode 31).
 
 Purpose: let an external AI reviewer read the directory tree, AndroidManifest.xml, build configuration, and the complete source of the Cruise mode player, TTS controller, web search classifier, and UI screens without cloning the repo.
 
@@ -100,7 +100,6 @@ settings.gradle.kts
 File: `app/src/main/AndroidManifest.xml`
 
 ```xml
-
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -140,7 +139,6 @@ File: `app/src/main/AndroidManifest.xml`
     </application>
 
 </manifest>
-
 ```
 
 ---
@@ -150,7 +148,6 @@ File: `app/src/main/AndroidManifest.xml`
 File: `app/build.gradle.kts`
 
 ```xml
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -171,8 +168,8 @@ android {
         applicationId = "com.tricklenet.tv"
         minSdk = 26
         targetSdk = 37
-        versionCode = 30
-        versionName = "1.0.30-debug"
+        versionCode = 31
+        versionName = "1.0.31-debug"
     }
 
     signingConfigs {
@@ -230,7 +227,6 @@ dependencies {
     implementation(libs.media3.ui)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
-
 ```
 
 ---
@@ -240,13 +236,11 @@ dependencies {
 File: `build.gradle.kts`
 
 ```xml
-
 plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.kotlin.android) apply false
     alias(libs.plugins.kotlin.compose) apply false
 }
-
 ```
 
 ---
@@ -256,7 +250,6 @@ plugins {
 File: `settings.gradle.kts`
 
 ```xml
-
 pluginManagement {
     repositories {
         google()
@@ -273,7 +266,6 @@ dependencyResolutionManagement {
 }
 rootProject.name = "TricklenetInternetTV"
 include(":app")
-
 ```
 
 ---
@@ -283,7 +275,6 @@ include(":app")
 File: `gradle/libs.versions.toml`
 
 ```toml
-
 [versions]
 agp = "9.5.1"
 kotlin = "2.4.21"
@@ -321,7 +312,6 @@ media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "medi
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-
 ```
 
 ---
@@ -341,9 +331,15 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -356,11 +352,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.tricklenet.tv.data.VideoItem
+import kotlinx.coroutines.delay
 
 /**
  * 🎢 Cruise mode — a doom-scroll-style vertical flow adapted for 10–20 kbps links.
  * Data-safe rules baked in:
- *  - only the video on the current page is resolved/loaded; neighbours are never prefetched
+ *  - only the settled page mounts a PlayerView; neighbours never touch the shared player
  *  - always plays the lowest resolution (144p / audio-only as configured)
  *  - stops automatically when you leave the screen; session item cap to bound data use
  *  - auto-advance to the next item only after the current one finishes playing
@@ -371,26 +368,36 @@ fun CruiseScreen(
     exo: ExoPlayer,
     playerStatus: String,
     isPlaying: Boolean,
+    progress: Float,
     startIndex: Int,
     /** Incremented by the player when the current video finished -> auto-advance to the next. */
     advanceTick: Int,
     onPlayIndex: (Int) -> Unit,
+    onTogglePlayPause: () -> Unit,
     onExit: () -> Unit,
 ) {
     val pagerState = rememberPagerState(initialPage = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))) { items.size }
+    var cancelledAdvance by remember { mutableIntStateOf(-1) }
+    var showAdvanceBanner by remember { mutableStateOf(false) }
     // Play when a page settles (and not while the user is mid-swipe).
     LaunchedEffect(pagerState.settledPage) {
+        showAdvanceBanner = false
         if (items.isNotEmpty()) onPlayIndex(pagerState.settledPage)
     }
-    // Auto-advance (no prefetch: the new page plays only after the previous one ended).
-    LaunchedEffect(advanceTick) {
-        if (advanceTick > 0 && pagerState.currentPage + 1 < items.size) {
+    // Show a dismissible 2-second countdown banner before auto-advancing (no prefetch).
+    LaunchedEffect(advanceTick, cancelledAdvance) {
+        if (advanceTick <= 0 || cancelledAdvance == advanceTick) return@LaunchedEffect
+        showAdvanceBanner = true
+        delay(2_000)
+        if (pagerState.currentPage + 1 < items.size) {
             pagerState.animateScrollToPage(pagerState.currentPage + 1)
         }
+        showAdvanceBanner = false
     }
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF050A12))) {
         VerticalPager(state = pagerState, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 0) { page ->
             val item = items[page]
+            val isSettled = page == pagerState.settledPage
             Column(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -411,17 +418,63 @@ fun CruiseScreen(
                     )
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = Color.Black), shape = RoundedCornerShape(14.dp)) {
-                    Box(modifier = Modifier.fillMaxWidth().height(260.dp).background(Color.Black)) {
-                        AndroidView(
-                            factory = { c ->
-                                PlayerView(c).apply {
-                                    this.player = exo
-                                    useController = true
-                                    keepScreenOn = true
-                                }
-                            },
-                            update = { it.player = exo },
-                            modifier = Modifier.fillMaxSize()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .background(Color.Black)
+                            .then(if (isSettled) Modifier.clickable { onTogglePlayPause() } else Modifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isSettled) {
+                            AndroidView(
+                                factory = { c ->
+                                    PlayerView(c).apply {
+                                        this.player = exo
+                                        useController = true
+                                        keepScreenOn = true
+                                    }
+                                },
+                                update = { it.player = exo },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            if (!isPlaying) {
+                                Text(
+                                    "▶️",
+                                    fontSize = 40.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(28.dp))
+                                        .background(Color(0x990B1322))
+                                        .padding(horizontal = 18.dp, vertical = 8.dp)
+                                )
+                            }
+                        } else {
+                            // Neighbour / off-screen page: no PlayerView, no data fetch, just a dark placeholder.
+                            Text("▶", fontSize = 34.sp, color = Color(0xFF334155))
+                        }
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { if (isSettled) progress.coerceIn(0f, 1f) else 0f },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                    color = Color(0xFF86EFAC),
+                    trackColor = Color(0xFF1E293B)
+                )
+                if (showAdvanceBanner && isSettled) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF1E3A5F))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("⏭ Next video in 2s…", fontSize = 12.sp, color = Color(0xFF9BE7A8), modifier = Modifier.weight(1f))
+                        Text(
+                            "(Cancel)",
+                            fontSize = 12.sp,
+                            color = Color(0xFFFFD38A),
+                            modifier = Modifier.clickable { cancelledAdvance = advanceTick; showAdvanceBanner = false }
                         )
                     }
                 }
@@ -431,7 +484,7 @@ fun CruiseScreen(
                         fontSize = 12.sp,
                         color = if (isPlaying) Color(0xFF86EFAC) else Color(0xFFFFD38A)
                     )
-                    Text("• 144p / lowest data", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+                    Text("• 144p / lowest data • tap video to play / pause", fontSize = 12.sp, color = Color(0xFF9FB0C9))
                 }
                 Text(item.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(
@@ -499,6 +552,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -567,7 +623,7 @@ import kotlinx.coroutines.withContext
 import androidx.lifecycle.lifecycleScope
 import java.util.Locale
 
-private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), DOWNLOADS("Downloads"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
+private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library"), COMPANION("Companion"), SETTINGS("Modes"), DOCTOR("Doctor"), HELP("Help"), ABOUT("About") }
 
 private const val TV_NOTIF_CHANNEL = "tv_playback"
 private const val TV_NOTIF_ID = 2201
@@ -591,6 +647,7 @@ class HomeActivity : ComponentActivity() {
     private val isPlayingState = mutableStateOf(false)
     private val isFullscreenState = mutableStateOf(false)
     private val fullscreenFillState = mutableStateOf(false)
+    private val cruiseProgress = mutableFloatStateOf(0f)
     private val videoWidthState = mutableIntStateOf(0)
     private val videoHeightState = mutableIntStateOf(0)
     private var playbackFailed = false
@@ -607,9 +664,14 @@ class HomeActivity : ComponentActivity() {
     private val notifTickHandler = Handler(Looper.getMainLooper())
     private val notifTick = object : Runnable {
         override fun run() {
-            if (player?.isPlaying == true) {
-                updatePlaybackNotification(true)
-                notifTickHandler.postDelayed(this, 1_000L)
+            player?.let { p ->
+                if (p.isPlaying) {
+                    if (p.duration > 0) {
+                        cruiseProgress.floatValue = (p.currentPosition.toFloat() / p.duration.toFloat()).coerceIn(0f, 1f)
+                    }
+                    updatePlaybackNotification(true)
+                    notifTickHandler.postDelayed(this, 1_000L)
+                }
             }
         }
     }
@@ -730,6 +792,7 @@ class HomeActivity : ComponentActivity() {
                     Player.STATE_BUFFERING -> "Buffering..."
                     Player.STATE_READY -> if (exo.isPlaying) "Playing" else "Paused / Ready"
                     Player.STATE_ENDED -> {
+                        cruiseProgress.floatValue = 0f
                         if (cruiseActiveState.value) {
                             cruiseAdvanceState.value++
                             "🎢 Cruise: next video…"
@@ -763,6 +826,8 @@ class HomeActivity : ComponentActivity() {
             val scope = rememberCoroutineScope()
             val ctx = LocalContext.current
             var tab by remember { mutableStateOf(Tab.HOME) }
+            var librarySection by remember { mutableStateOf("downloads") }
+            var fullDownloadManager by remember { mutableStateOf(false) }
 
             val mode by repo.playbackMode.collectAsState(initial = PlaybackMode.DIRECT)
             val preset by repo.preset.collectAsState(initial = "2G")
@@ -776,6 +841,12 @@ class HomeActivity : ComponentActivity() {
             val relayUrl by repo.relayUrl.collectAsState(initial = "")
             val companionUrl by repo.companionUrl.collectAsState(initial = "")
             val ttsSettings by repo.ttsSettings.collectAsState(initial = VideoRepository.TtsSettings())
+            // Keep the Activity-side TTS controller in sync with DataStore so pitch/rate/voice/pause
+            // changes take effect immediately, not just on the next TTS restart.
+            LaunchedEffect(ttsSettings) {
+                this@HomeActivity.ttsSettings = ttsSettings
+                applyTtsParams()
+            }
             val ttsVoicesRevision = ttsVoicesVersion.intValue
             val favorites by repo.favorites.collectAsState(initial = emptyList())
             val recents by repo.recents.collectAsState(initial = emptyList())
@@ -1101,9 +1172,11 @@ class HomeActivity : ComponentActivity() {
                 val tier = if (initialPlan.audioOnly) "audio" else initialPlan.label.ifBlank { "video" }
                 val job = dl.enqueue(id, streamTitle.ifBlank { item.title }, initialPlan, tier)
                 if (job == null) { toast("No playable stream to download"); return }
-                toast("📥 Added to Downloads • reuses playback cache")
-                status = "📥 Download queued — see Downloads tab for pause / resume."
-                tab = Tab.DOWNLOADS
+                toast("📥 Added to Library → Active • reuses playback cache")
+                status = "📥 Download queued — see Library → ⬇️ Active for pause / resume."
+                tab = Tab.LIBRARY
+                librarySection = "active"
+                fullDownloadManager = false
                 cacheSize = repo.chunkCache.sizeBytes()
             }
 
@@ -1157,25 +1230,37 @@ class HomeActivity : ComponentActivity() {
                 val cruiseOn = cruiseActive
                 BackHandler(enabled = cruiseOn) {
                     cruiseActiveState.value = false
-                    exo.pause()
+                    cruiseProgress.floatValue = 0f
+                    exo.stop()
+                    exo.clearMediaItems()
                     cruiseItems = emptyList()
                     status = "🎢 Cruise exited — playback stopped to save data."
                 }
                 if (cruiseOn && cruiseItems.isNotEmpty()) {
+                    val cruiseProgressValue by cruiseProgress
                     CruiseScreen(
                         items = cruiseItems,
                         exo = exo,
                         playerStatus = playerStatus.value,
                         isPlaying = isPlayingState.value,
+                        progress = cruiseProgressValue,
                         startIndex = cruiseStart,
                         advanceTick = cruiseAdvance,
                         onPlayIndex = { idx ->
                             val it = cruiseItems.getOrNull(idx)
-                            if (it != null && (nowPlaying?.id != it.id || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) playItem(it)
+                            if (it != null && (nowPlaying?.id != it.id || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) {
+                                cruiseProgress.floatValue = 0f
+                                playItem(it)
+                            }
+                        },
+                        onTogglePlayPause = {
+                            if (exo.isPlaying) exo.pause() else if (exo.playbackState != Player.STATE_IDLE) exo.play()
                         },
                         onExit = {
                             cruiseActiveState.value = false
-                            exo.pause()
+                            cruiseProgress.floatValue = 0f
+                            exo.stop()
+                            exo.clearMediaItems()
                             cruiseItems = emptyList()
                             status = "🎢 Cruise exited — playback stopped to save data."
                         }
@@ -1214,6 +1299,19 @@ class HomeActivity : ComponentActivity() {
                                 }
                             },
                             actions = {
+                                val dataSaverLabel = when {
+                                    preset == "Tricklenet 💦" -> "💦 Tricklenet"
+                                    audioOnly || resolution == ResolutionMode.AUDIO_ONLY -> "🎧 Audio only"
+                                    preset == "2G" -> "📶 2G saver"
+                                    else -> "⚡ Normal"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0xFF1E3A5F))
+                                        .clickable { tab = Tab.SETTINGS }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) { Text("$dataSaverLabel ⚙️", fontSize = 10.sp, color = Color(0xFF9BE7A8), maxLines = 1) }
                                 IconButton(onClick = { tab = Tab.HELP }) { Text("💡", fontSize = 18.sp) }
                                 IconButton(onClick = { tab = Tab.DOCTOR }) { Text("🩺", fontSize = 18.sp) }
                                 IconButton(onClick = { tab = Tab.ABOUT }) { Text("ℹ️", fontSize = 18.sp) }
@@ -1222,11 +1320,20 @@ class HomeActivity : ComponentActivity() {
                         )
                     },
                     bottomBar = {
+                        val activeDlCount = dlJobs.count { it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED }
                         NavigationBar(containerColor = Color(0xFF121B2E)) {
                             NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Text("🏠", fontSize = 18.sp) }, label = { Text("Home", fontSize = 11.sp) })
                             NavigationBarItem(selected = tab == Tab.SEARCH, onClick = { tab = Tab.SEARCH }, icon = { Text("🔎", fontSize = 18.sp) }, label = { Text("Search", fontSize = 11.sp) })
-                            NavigationBarItem(selected = tab == Tab.LIBRARY, onClick = { tab = Tab.LIBRARY }, icon = { Text("📚", fontSize = 18.sp) }, label = { Text("Library", fontSize = 11.sp) })
-                            NavigationBarItem(selected = tab == Tab.DOWNLOADS, onClick = { tab = Tab.DOWNLOADS; cacheSize = repo.chunkCache.sizeBytes() }, icon = { Text("📥", fontSize = 18.sp) }, label = { Text("Downloads", fontSize = 10.sp) })
+                            NavigationBarItem(
+                                selected = tab == Tab.LIBRARY,
+                                onClick = { tab = Tab.LIBRARY; fullDownloadManager = false; cacheSize = repo.chunkCache.sizeBytes() },
+                                icon = {
+                                    BadgedBox(badge = { if (activeDlCount > 0) Badge { Text(activeDlCount.toString()) } }) {
+                                        Text("📚", fontSize = 18.sp)
+                                    }
+                                },
+                                label = { Text("Library", fontSize = 11.sp) }
+                            )
                             NavigationBarItem(selected = tab == Tab.COMPANION, onClick = { tab = Tab.COMPANION }, icon = { Text("📡", fontSize = 18.sp) }, label = { Text("Companion", fontSize = 11.sp) })
                             NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Text("⚙️", fontSize = 18.sp) }, label = { Text("Modes", fontSize = 11.sp) })
                         }
@@ -1263,7 +1370,6 @@ class HomeActivity : ComponentActivity() {
                                 captionTracks = captionTracks,
                                 selectedCaption = selectedCaption,
                                 audioOnly = audioOnly || resolution == ResolutionMode.AUDIO_ONLY,
-                                fullscreen = isFullscreenState.value,
                                 onFullscreen = { setFullscreen(it) },
                                 renderMode = renderMode,
                                 isFavorite = isFavorite,
@@ -1357,7 +1463,33 @@ class HomeActivity : ComponentActivity() {
                                         .onFailure { toast("No browser available to open this link") }
                                 }
                             )
-                            Tab.LIBRARY -> LibraryTab(
+                            Tab.LIBRARY -> if (fullDownloadManager) {
+                                Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1322))) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TextButton(onClick = { fullDownloadManager = false }) { Text("← Library") }
+                                        Text("📥 Full download manager", fontSize = 13.sp, color = Color(0xFF9BE7A8))
+                                    }
+                                    DownloadsTab(
+                                        jobs = dlJobs,
+                                        saved = libraryItems,
+                                        cacheSize = cacheSize,
+                                        onPause = { dl.pause(it) },
+                                        onResume = { dl.resume(it); cacheSize = repo.chunkCache.sizeBytes() },
+                                        onCancel = { dl.cancel(it); toast("Download cancelled") },
+                                        onRetry = { dl.retry(it); toast("Retrying download…") },
+                                        onDismiss = { dl.dismiss(it) },
+                                        onPlayPart = { playPart(it) },
+                                        onPlaySaved = { playSaved(it) },
+                                        onDeleteSaved = { item -> scope.launch { lib.removeDownload(item.id); toast("Deleted ${item.title.take(30)}") } },
+                                        onClearCache = { repo.chunkCache.clear(); cacheSize = 0L; toast("🧹 Playback cache cleared (saved downloads kept)") },
+                                    )
+                                }
+                            } else LibraryTab(
+                                section = librarySection,
+                                onSection = { librarySection = it },
                                 items = libraryItems,
                                 watched = watchedItems,
                                 onPlayFile = { file, audioFile ->
@@ -1393,19 +1525,14 @@ class HomeActivity : ComponentActivity() {
                                 onOpenFolder = {
                                     toast("Downloads folder: ${lib.downloadsDir().absolutePath}")
                                 },
-                            )
-                            Tab.DOWNLOADS -> DownloadsTab(
-                                jobs = dlJobs,
-                                saved = libraryItems,
+                                dlJobs = dlJobs,
                                 cacheSize = cacheSize,
-                                onPause = { dl.pause(it) },
-                                onResume = { dl.resume(it); cacheSize = repo.chunkCache.sizeBytes() },
-                                onCancel = { dl.cancel(it); toast("Download cancelled") },
-                                onRetry = { dl.retry(it); toast("Retrying download…") },
-                                onDismiss = { dl.dismiss(it) },
+                                onOpenDownloads = { fullDownloadManager = true; cacheSize = repo.chunkCache.sizeBytes() },
+                                onPauseDownload = { dl.pause(it.key) },
+                                onResumeDownload = { dl.resume(it.key); cacheSize = repo.chunkCache.sizeBytes() },
+                                onCancelDownload = { dl.cancel(it.key); toast("Download cancelled") },
+                                onRetryDownload = { dl.retry(it.key); toast("Retrying download…") },
                                 onPlayPart = { playPart(it) },
-                                onPlaySaved = { playSaved(it) },
-                                onDeleteSaved = { item -> scope.launch { lib.removeDownload(item.id); toast("Deleted ${item.title.take(30)}") } },
                                 onClearCache = { repo.chunkCache.clear(); cacheSize = 0L; toast("🧹 Playback cache cleared (saved downloads kept)") },
                             )
                             Tab.COMPANION -> CompanionTab(
@@ -1426,7 +1553,16 @@ class HomeActivity : ComponentActivity() {
                                 onSpeed = { scope.launch { repo.setSpeed(it) } },
                                 onAudioCodec = { scope.launch { repo.setAudioCodec(it) } },
                                 onRelayUrl = { scope.launch { repo.setRelayUrl(it) } },
-                                onCompanionUrl = { scope.launch { repo.setCompanionUrl(it) } },
+                                onCompanionUrl = { raw ->
+                                    val host = CompanionWire.inviteHost(raw)
+                                    val p = CompanionWire.invitePort(raw)
+                                    val secret = CompanionWire.inviteSecret(raw)
+                                    val tier = CompanionWire.inviteTier(raw)
+                                    // Always persist a full invite URI (host, port, secret, tier) when
+                                    // those fields are available, so Companion playback never loses the code.
+                                    val saved = if (host.isNotBlank() && secret.isNotBlank()) CompanionWire.inviteUri(host, p, secret, tier) else raw
+                                    scope.launch { repo.setCompanionUrl(saved) }
+                                },
                                 ttsSettings = ttsSettings,
                                 ttsVoiceLabels = ttsVoiceLabels.toList(),
                                 ttsVoiceNames = ttsVoiceNames.toList(),
@@ -1437,6 +1573,7 @@ class HomeActivity : ComponentActivity() {
                                 onTtsPauseMs = { scope.launch { repo.setTtsPauseMs(it) } },
                                 onTtsChunkChars = { scope.launch { repo.setTtsChunkChars(it) } },
                                 onTtsPreview = { startTts("This is how your reading voice sounds. Short sentences, natural pauses, and a comfortable pace.") },
+                                ttsChunkPreview = { splitTtsChunks(it) },
                                 favorites = favorites,
                                 onPlayFavorite = { playItem(it) },
                             )
@@ -1636,7 +1773,6 @@ private fun HomeTab(
     captionTracks: List<CaptionTrack>,
     selectedCaption: String?,
     audioOnly: Boolean,
-    fullscreen: Boolean,
     onFullscreen: (Boolean) -> Unit,
     renderMode: RenderMode,
     isFavorite: Boolean,
@@ -1672,28 +1808,8 @@ private fun HomeTab(
         val at = infoText?.publishedAt?.takeIf { it > 0L } ?: nowPlaying?.publishedAt ?: 0L
         if (at > 0L) java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.US).format(java.util.Date(at)) else ""
     }
-    BackHandler(enabled = fullscreen) { onFullscreen(false) }
-    if (fullscreen) {
-        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-            AndroidView(
-                factory = { c ->
-                    PlayerView(c).apply {
-                        this.player = exo
-                        useController = true
-                        keepScreenOn = true
-                        setFullscreenButtonClickListener { onFullscreen(false) }
-                    }
-                },
-                update = { it.player = exo },
-                modifier = Modifier.fillMaxSize()
-            )
-            FilledTonalIconButton(
-                onClick = { onFullscreen(false) },
-                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(44.dp)
-            ) { Text("⤢", fontSize = 20.sp, color = Color.White) }
-        }
-        return
-    }
+    // True fullscreen is rendered at the Activity root (outside Scaffold), so no fullscreen
+    // branch belongs here. setFullscreen(true) uses sensor-driven orientation.
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1952,6 +2068,22 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
                 if (age.isNotBlank()) {
                     Text("🗓️ $age", fontSize = 11.sp, color = Color(0xFFFDE68A), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                val isYouTube = item.url.startsWith("/watch") || item.url.contains("youtube.com") ||
+                    item.url.contains("youtu.be") || item.url.matches(Regex("^[A-Za-z0-9_-]{11}$"))
+                val secs = parseDurationSeconds(item.duration)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (isYouTube) "▶ YouTube" else "📄 Direct File",
+                        fontSize = 10.sp, color = Color(0xFF7DD3FC), maxLines = 1
+                    )
+                    if (secs > 0) {
+                        // 2G / Tricklenet 💦 audio-first profile is ~16 kbps (~2 KB/s).
+                        Text(
+                            "💦 ~${formatBytes(secs.toLong() * 2_000L)} @ 16 kbps (2G)",
+                            fontSize = 10.sp, color = Color(0xFF9BE7A8), maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
@@ -1959,6 +2091,8 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
 
 @Composable
 private fun LibraryTab(
+    section: String,
+    onSection: (String) -> Unit,
     items: List<LibraryItem>,
     watched: List<VideoItem>,
     onPlayFile: (String, String) -> Unit,
@@ -1967,20 +2101,65 @@ private fun LibraryTab(
     onDeleteWatched: (VideoItem) -> Unit,
     onClearWatched: () -> Unit,
     onOpenFolder: () -> Unit,
+    dlJobs: List<DownloadJob>,
+    cacheSize: Long,
+    onOpenDownloads: () -> Unit,
+    onPauseDownload: (DownloadJob) -> Unit,
+    onResumeDownload: (DownloadJob) -> Unit,
+    onCancelDownload: (DownloadJob) -> Unit,
+    onRetryDownload: (DownloadJob) -> Unit,
+    onPlayPart: (DownloadJob) -> Unit,
+    onClearCache: () -> Unit,
 ) {
-    var section by remember { mutableStateOf("downloads") }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Text("📚 Library", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC))
             Text("Re-watch without re-downloading. Downloads are saved videos/streams on this phone; open one to play it offline.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = section == "downloads", onClick = { section = "downloads" }, label = { Text("⬇️ Downloads (${items.size})") })
-                FilterChip(selected = section == "watched", onClick = { section = "watched" }, label = { Text("👀 Watching (${watched.size})") })
+            val activeDlCount = dlJobs.count { it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                FilterChip(selected = section == "downloads", onClick = { onSection("downloads") }, label = { Text("⬇️ Downloads (${items.size})") })
+                FilterChip(selected = section == "active", onClick = { onSection("active") }, label = { Text("⬇️ Active ($activeDlCount)") })
+                FilterChip(selected = section == "watched", onClick = { onSection("watched") }, label = { Text("👀 Watching (${watched.size})") })
             }
         }
-        if (section == "downloads") {
+        if (section == "active") {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Downloads queue • ♻️ cache ${formatBytes(cacheSize)}", fontSize = 12.sp, color = Color(0xFF9BE7A8), modifier = Modifier.weight(1f))
+                    TextButton(onClick = onOpenDownloads) { Text("📥 Full manager") }
+                    TextButton(onClick = onClearCache) { Text("🧹 Cache") }
+                }
+            }
+            if (dlJobs.isEmpty()) {
+                item { Text("No active downloads. Play a video, then tap “⬇️ Download this video to Library” on the Home tab.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+            } else {
+                items(dlJobs, key = { it.key }) { j ->
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(j.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val sizeHint = if (j.totalBytes > 0) "/${formatBytes(j.totalBytes)}" else ""
+                            Text("${j.status.label} • ${formatBytes(j.bytes)}$sizeHint${if (j.cachedBytes > 0) " • ♻️ ${formatBytes(j.cachedBytes)} cache" else ""}", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                            if (j.status == DlStatus.RUNNING || j.status == DlStatus.QUEUED) {
+                                LinearProgressIndicator(progress = { j.progress }, modifier = Modifier.fillMaxWidth().height(4.dp))
+                            }
+                            if (j.error.isNotBlank()) Text(j.error.take(140), fontSize = 11.sp, color = Color(0xFFFFD38A))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                when (j.status) {
+                                    DlStatus.RUNNING, DlStatus.QUEUED -> OutlinedButton(onClick = { onPauseDownload(j) }) { Text("⏸ Pause") }
+                                    DlStatus.PAUSED -> Button(onClick = { onResumeDownload(j) }) { Text("▶️ Resume") }
+                                    DlStatus.ERROR -> Button(onClick = { onRetryDownload(j) }) { Text("🔄 Retry") }
+                                    else -> {}
+                                }
+                                OutlinedButton(onClick = { onPlayPart(j) }) { Text("📺 Play part") }
+                                TextButton(onClick = { onCancelDownload(j) }) { Text("✕") }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (section == "downloads") {
             item {
                 val total = items.sumOf { it.sizeBytes }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2244,6 +2423,7 @@ private fun SettingsTab(
     onTtsPauseMs: (Int) -> Unit,
     onTtsChunkChars: (Int) -> Unit,
     onTtsPreview: () -> Unit,
+    ttsChunkPreview: (String) -> List<String>,
     favorites: List<VideoItem>,
     onPlayFavorite: (VideoItem) -> Unit,
 ) {
@@ -2290,8 +2470,8 @@ private fun SettingsTab(
                 Text("2) Connect both phones (hotspot/Tailscale/LAN).", fontSize = 12.sp)
                 Text("3) Start server on companion and copy its URL.", fontSize = 12.sp)
                 Text("4) Paste it below. Companion compresses & sends only requested content.", fontSize = 12.sp)
-                OutlinedTextField(value = companionText, onValueChange = { companionText = it }, label = { Text("Companion URL (e.g. http://192.168.43.1:8080/fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Button(onClick = { onCompanionUrl(companionText) }) { Text("Save companion URL") }
+                OutlinedTextField(value = companionText, onValueChange = { companionText = it }, label = { Text("Companion invite (tricklenet://companion?host=...&port=...&secret=...&tier=...)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Button(onClick = { onCompanionUrl(companionText) }) { Text("Save companion invite") }
                 Text("Companion server APK is a separate module (same Tricklenet series). This app can use it now by URL.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
             } }
         }
@@ -2371,6 +2551,18 @@ private fun SettingsTab(
                 Text("⬇️ = installed offline voice (works with no data)  •  ☁️ = network voice (uses data)", fontSize = 10.sp, color = Color(0xFF9FB0C9))
             }
             Spacer(Modifier.height(4.dp))
+            val previewText = "hello friends welcome to tricklenet world tv today we are testing natural reading pace for long captions without much punctuation and this sentence keeps going so you can see how each chunk pauses for breath before the next one"
+            val allPreviewChunks = ttsChunkPreview(previewText)
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(10.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Live chunk preview • ⏸ [${ttsSettings.sentencePauseMs}ms] pause", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF7DD3FC))
+                    Text(
+                        allPreviewChunks.take(6).joinToString("\n⏸ [${ttsSettings.sentencePauseMs}ms]\n") { "• $it" } +
+                            if (allPreviewChunks.size > 6) "\n⏸ …" else "",
+                        fontSize = 10.sp, color = Color(0xFFD7E2F2)
+                    )
+                }
+            }
             Button(onClick = onTtsPreview) { Text("▶ Test voice") }
             Text("Pacing tip: transcripts without punctuation are automatically split at clauses/words and given a short pause per sentence.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         } }
@@ -2561,7 +2753,13 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.30)") {
+        item { SectionCard("Fixed in this version (1.0.31)") {
+            Text("• 🛠️ Critical fixes: TTS settings now apply immediately; Cruise fully stops playback on exit and only mounts the current page; dead fullscreen branch removed; 416 Range probe retries with plain GET; Companion saves the complete invite URI (host/port/secret/tier); TTS requests and releases audio focus and pauses on focus loss.")
+            Text("• 📚 Simpler navigation: 5-tab bottom bar — Downloads lives inside Library → ⬇️ Active with a live badge; tap the data-saver pill in the top bar to jump to Modes.")
+            Text("• 🎢 Cruise: tap video to play/pause, thin progress bar, dismissible '⏭ Next video in 2s… (Cancel)' auto-advance banner.")
+            Text("• 🏷️ Search results show YouTube vs Direct File badge and an estimated 2G (16 kbps) data footprint when duration is known.")
+        } }
+        item { SectionCard("Fixed in 1.0.30") {
             Text("• 🌐 Web search is honest now: playable video/audio links and YouTube hits are listed separately from ordinary webpages (which open in the browser, never in the player).")
             Text("• 🔊 Smarter TTS pacing: unpunctuated transcripts are split at clauses/conjunctions/words with a short breath pause per sentence.")
             Text("• 🎛️ TTS settings in Modes: pitch, speed, voice picker (offline ⬇️ vs network ☁️), sentence pause, max chunk size, and voice test.")
@@ -2638,6 +2836,42 @@ private fun AboutTab() {
     private val cruiseAdvanceState = mutableIntStateOf(0)
     /** Bumped whenever the voice list is refreshed, so Compose recomposes the TTS voice chips. */
     private val ttsVoicesVersion = mutableIntStateOf(0)
+    /** Audio focus held only while TTS is speaking; ducked so notifications/maps are not drowned out. */
+    private var audioManager: AudioManager? = null
+    private var ttsFocusRequest: AudioFocusRequest? = null
+    private val ttsFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+        ) {
+            if (ttsSpeaking && !ttsPaused) {
+                pauseTts()
+                ttsStatus.value = "⏸ TTS paused (audio focus lost)"
+                updateTtsNotification()
+            }
+        }
+    }
+
+    private fun requestTtsAudioFocus(): Boolean {
+        val am = audioManager ?: getSystemService(AudioManager::class.java).also { audioManager = it }
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(ttsFocusListener)
+            .build()
+        ttsFocusRequest = req
+        return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonTtsAudioFocus() {
+        val am = audioManager ?: return
+        ttsFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        ttsFocusRequest = null
+    }
 
     private fun refreshTtsVoices() {
         val engine = tts ?: return
@@ -2744,6 +2978,12 @@ private fun AboutTab() {
     private fun startTts(text: String) {
         val chunks = splitTtsChunks(text)
         if (chunks.isEmpty()) { Toast.makeText(this, "No text to read", Toast.LENGTH_SHORT).show(); return }
+        if (!requestTtsAudioFocus()) {
+            ttsStatus.value = "⏸ TTS paused (audio focus unavailable)"
+            ttsActive.value = true
+            updateTtsNotification()
+            return
+        }
         ttsEpoch++
         ttsChunks = chunks
         ttsIndex = 0
@@ -2762,6 +3002,7 @@ private fun AboutTab() {
         if (ttsIndex < 0) ttsIndex = 0
         if (ttsIndex >= ttsChunks.size) {
             ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+            abandonTtsAudioFocus()
             ttsStatus.value = "✅ TTS finished"
             updateTtsNotification()
             return
@@ -2777,6 +3018,7 @@ private fun AboutTab() {
         val res = engine.speak(chunk, queueMode, params, id)
         if (res == TextToSpeech.ERROR) {
             ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+            abandonTtsAudioFocus()
             ttsStatus.value = "TTS failed on this device"
             updateTtsNotification()
             Toast.makeText(this, "TTS failed on this device", Toast.LENGTH_SHORT).show()
@@ -2802,14 +3044,15 @@ private fun AboutTab() {
                         } else speakNextChunk(flush = true)
                     } else {
                         ttsSpeaking = false; ttsPaused = false; ttsActive.value = false
+                        abandonTtsAudioFocus()
                         ttsStatus.value = "✅ TTS finished"
                         updateTtsNotification()
                     }
                 }
             }
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; ttsStatus.value = "TTS error"; updateTtsNotification() } }
-            override fun onError(utteranceId: String?, errorCode: Int) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; ttsStatus.value = "TTS error ($errorCode)"; updateTtsNotification() } }
+            override fun onError(utteranceId: String?) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; abandonTtsAudioFocus(); ttsStatus.value = "TTS error"; updateTtsNotification() } }
+            override fun onError(utteranceId: String?, errorCode: Int) { runOnUiThread { ttsSpeaking = false; ttsPaused = false; ttsActive.value = false; abandonTtsAudioFocus(); ttsStatus.value = "TTS error ($errorCode)"; updateTtsNotification() } }
         })
     }
 
@@ -2819,6 +3062,7 @@ private fun AboutTab() {
         ttsPaused = true
         ttsSpeaking = false
         try { tts?.stop() } catch (_: Exception) {}
+        abandonTtsAudioFocus()
         ttsStatus.value = "⏸ TTS paused ${minOf(ttsIndex + 1, maxOf(1, ttsChunks.size))}/${ttsChunks.size}"
         updateTtsNotification()
     }
@@ -2826,6 +3070,11 @@ private fun AboutTab() {
     private fun resumeTts() {
         if (ttsChunks.isEmpty()) return
         if (!ttsPaused && ttsSpeaking) return
+        if (!requestTtsAudioFocus()) {
+            ttsStatus.value = "⏸ TTS paused (audio focus unavailable)"
+            updateTtsNotification()
+            return
+        }
         ttsEpoch++
         ttsPaused = false
         ttsSpeaking = true
@@ -2845,7 +3094,10 @@ private fun AboutTab() {
         val wasSpeaking = ttsSpeaking || ttsActive.value
         ttsSpeaking = true
         ttsPaused = false
-        if (wasSpeaking) speakNextChunk(flush = true) else updateTtsNotification()
+        if (wasSpeaking) {
+            if (requestTtsAudioFocus()) speakNextChunk(flush = true)
+            else { ttsSpeaking = false; ttsPaused = true; ttsStatus.value = "⏸ TTS paused (audio focus unavailable)"; updateTtsNotification() }
+        } else updateTtsNotification()
     }
 
     private fun ttsForward15s() {
@@ -2857,7 +3109,10 @@ private fun AboutTab() {
         val wasSpeaking = ttsSpeaking || ttsActive.value
         ttsSpeaking = true
         ttsPaused = false
-        if (wasSpeaking) speakNextChunk(flush = true) else updateTtsNotification()
+        if (wasSpeaking) {
+            if (requestTtsAudioFocus()) speakNextChunk(flush = true)
+            else { ttsSpeaking = false; ttsPaused = true; ttsStatus.value = "⏸ TTS paused (audio focus unavailable)"; updateTtsNotification() }
+        } else updateTtsNotification()
     }
 
     private fun stopTts() {
@@ -2866,6 +3121,7 @@ private fun AboutTab() {
         ttsPaused = false
         ttsActive.value = false
         try { tts?.stop() } catch (_: Exception) {}
+        abandonTtsAudioFocus()
         ttsStatus.value = "⏹ TTS stopped"
         NotificationManagerCompat.from(this).cancel(TTS_NOTIF_ID)
     }
@@ -2970,6 +3226,7 @@ private fun AboutTab() {
         notifTickHandler.removeCallbacks(notifTick)
         try { unregisterReceiver(notifActionReceiver) } catch (_: Exception) {}
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+        abandonTtsAudioFocus()
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
         try { player?.release() } catch (_: Exception) {}
         player = null
@@ -3321,14 +3578,15 @@ fun CompanionTab(
                     val parsed = CompanionWire.parseInvite(txt)
                     if (parsed != null) {
                         addr = parsed.first; port = parsed.second; code = parsed.third
-                        onCompanionUrl("tricklenet://companion?host=${parsed.first}&port=${parsed.second}&secret=${parsed.third}")
+                        onCompanionUrl(CompanionWire.inviteUri(parsed.first, parsed.second.toIntOrNull() ?: CompanionWire.PORT, parsed.third, tierId))
                         onToast("Invite pasted")
                     } else onToast("Clipboard has no Companion invite")
                 }) { Text("📋 Paste invite") }
                 OutlinedButton(onClick = {
-                    val base = if (addr.isBlank()) "" else "http://$addr:${port.ifBlank { CompanionWire.PORT.toString() }}/"
-                    onCompanionUrl(base)
-                    onToast("Saved address")
+                    val p = port.toIntOrNull() ?: CompanionWire.PORT
+                    val inv = CompanionWire.inviteUri(addr.trim(), p, code.trim(), tierId)
+                    onCompanionUrl(inv)
+                    onToast("Saved Companion invite")
                 }) { Text("💾 Save") }
             }
             Text("Tip: both phones on the same hotspot/Wi-Fi, or Tailscale VPN (100.x.y.z), or a port-forward. HTTP not required — this app talks its own small TCP protocol.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
@@ -5701,19 +5959,30 @@ class VideoRepository(private val context: Context) {
      * playable audio/video, otherwise a short honest reason for refusing to play it.
      */
     suspend fun probeDirectMedia(url: String): String? = withContext(Dispatchers.IO) {
+        val ua = "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0"
+        fun classify(resp: Response): String? {
+            val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
+            if (!resp.isSuccessful && resp.code != 206) return "HTTP ${resp.code}"
+            if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
+                return "this is a webpage ($ct), not a video file"
+            }
+            return if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
+            else "unsupported content type ($ct)"
+        }
         val req = Request.Builder().url(url)
             .header("Range", "bytes=0-0")
-            .header("User-Agent", "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0")
+            .header("User-Agent", ua)
             .build()
         try {
             client.newCall(req).execute().use { resp ->
-                val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
-                if (!resp.isSuccessful && resp.code != 206) return@withContext "HTTP ${resp.code}"
-                if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
-                    return@withContext "this is a webpage ($ct), not a video file"
+                if (resp.code == 416) {
+                    // Some servers (dynamic generators, unknown content length) refuse a 1-byte
+                    // Range with 416. Retry once with a plain GET and inspect only headers;
+                    // .use closes the body immediately without downloading the media.
+                    val getReq = Request.Builder().url(url).header("User-Agent", ua).build()
+                    return@withContext client.newCall(getReq).execute().use { classify(it) }
                 }
-                if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
-                else "unsupported content type ($ct)"
+                classify(resp)
             }
         } catch (e: Exception) {
             "could not check link (${e.message?.take(60) ?: e.javaClass.simpleName})"

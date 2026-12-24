@@ -2260,19 +2260,30 @@ class VideoRepository(private val context: Context) {
      * playable audio/video, otherwise a short honest reason for refusing to play it.
      */
     suspend fun probeDirectMedia(url: String): String? = withContext(Dispatchers.IO) {
+        val ua = "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0"
+        fun classify(resp: Response): String? {
+            val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
+            if (!resp.isSuccessful && resp.code != 206) return "HTTP ${resp.code}"
+            if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
+                return "this is a webpage ($ct), not a video file"
+            }
+            return if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
+            else "unsupported content type ($ct)"
+        }
         val req = Request.Builder().url(url)
             .header("Range", "bytes=0-0")
-            .header("User-Agent", "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0")
+            .header("User-Agent", ua)
             .build()
         try {
             client.newCall(req).execute().use { resp ->
-                val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
-                if (!resp.isSuccessful && resp.code != 206) return@withContext "HTTP ${resp.code}"
-                if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
-                    return@withContext "this is a webpage ($ct), not a video file"
+                if (resp.code == 416) {
+                    // Some servers (dynamic generators, unknown content length) refuse a 1-byte
+                    // Range with 416. Retry once with a plain GET and inspect only headers;
+                    // .use closes the body immediately without downloading the media.
+                    val getReq = Request.Builder().url(url).header("User-Agent", ua).build()
+                    return@withContext client.newCall(getReq).execute().use { classify(it) }
                 }
-                if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
-                else "unsupported content type ($ct)"
+                classify(resp)
             }
         } catch (e: Exception) {
             "could not check link (${e.message?.take(60) ?: e.javaClass.simpleName})"
