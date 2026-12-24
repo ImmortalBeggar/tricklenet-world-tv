@@ -537,6 +537,8 @@ data class StreamInfo(
     val publishedAt: Long = 0L,
     val uploader: String = "",
     val views: String = "",
+    /** Human duration ("3:21") from videoDetails.lengthSeconds when available. */
+    val duration: String = "",
 )
 
 /**
@@ -1324,7 +1326,7 @@ class VideoRepository(private val context: Context) {
             if (id != null) {
                 val info = fetchStreams(id)
                 return@withContext listOf(
-                    VideoItem(id, info?.title ?: "Video $id", info?.uploader ?: "", "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id",
+                    VideoItem(id, info?.title ?: "Video $id", info?.uploader ?: "", info?.duration ?: "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id",
                         views = info?.views ?: "", published = info?.published ?: "", publishedAt = info?.publishedAt ?: 0L)
                 )
             }
@@ -1468,9 +1470,9 @@ class VideoRepository(private val context: Context) {
                             ?: v.optJSONObject("ownerText")?.optJSONArray("runs")
                                 ?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }
                                 ?: ""
-                        val dur = v.optJSONObject("lengthText")?.optString("simpleText", "")
-                            ?: v.optJSONObject("lengthSeconds")?.optString("simpleText", "") ?: ""
-                        val views = v.optJSONObject("viewCountText")?.optString("simpleText", "") ?: ""
+                        val dur = runsOrSimple(v.optJSONObject("lengthText"))
+                            .ifBlank { runsOrSimple(v.optJSONObject("lengthSeconds")) }
+                        val views = runsOrSimple(v.optJSONObject("viewCountText"))
                         val pt = v.optJSONObject("publishedTimeText")
                         val published = pt?.optString("simpleText", "")?.ifBlank { null }
                             ?: pt?.optJSONArray("runs")?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }?.ifBlank { null }
@@ -1619,6 +1621,7 @@ class VideoRepository(private val context: Context) {
                 progressiveBitrate = progressiveBitrate,
                 uploader = vd.optString("author", ""),
                 views = formatViews(vd.optString("viewCount", "").toLongOrNull() ?: -1L),
+                duration = formatDur(vd.optString("lengthSeconds", "0").toIntOrNull() ?: -1),
             )
         }
         if (log) logResolve("YouTube direct [$clientName]: no playable URLs")
@@ -1896,12 +1899,17 @@ class VideoRepository(private val context: Context) {
                 val locHost = runCatching { Uri.parse(loc).host ?: "" }.getOrNull().orEmpty()
                 val errMsg = listOf(body.replace("\n"," ").take(120), if (loc.isNotBlank()) "locHost=$locHost" else "").filter { it.isNotBlank() }.joinToString(" | ")
                 val contentRange = resp.header("Content-Range", "") ?: ""
-                val totalLen = Regex("""/(\\d+)""").find(contentRange)?.groupValues?.get(1)?.toLongOrNull()
+                // Kotlin raw string: use single backslash so /(\d+) matches digits after '/'.
+                val totalLen = if (resp.code == 206) {
+                    Regex("""/(\d+)""").find(contentRange)?.groupValues?.get(1)?.toLongOrNull()
+                } else null
+                // A 206 body is only the requested 1024-byte slice — never report it as total size.
+                val size = if (resp.code == 206) totalLen ?: -1L else (resp.body?.contentLength() ?: -1L)
                 val r = ProbeResult(
                     ok = resp.isSuccessful,
                     httpCode = resp.code,
                     contentType = resp.header("Content-Type", "") ?: "",
-                    contentLength = totalLen ?: (resp.body?.contentLength() ?: -1L),
+                    contentLength = size,
                     finalHost = resp.request.url.host,
                     error = errMsg.take(180),
                     acceptRanges = resp.header("Accept-Ranges", "") ?: ""
@@ -2171,6 +2179,16 @@ class VideoRepository(private val context: Context) {
         val res = profile.resolution.maxHeight
         val fpsSkip = profile.frameSkip.n
         return "$base${sep}url=${URLEncoder.encode(url, "UTF-8")}&bw=$bw&res=$res&skip=$fpsSkip&audio=${profile.audioOnly}"
+    }
+
+    /** Innertube text renderers use either simpleText or runs; read both. */
+    private fun runsOrSimple(obj: JSONObject?): String {
+        if (obj == null) return ""
+        obj.optJSONArray("runs")?.let { runs ->
+            val text = (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" }
+            if (text.isNotBlank()) return text
+        }
+        return obj.optString("simpleText", "")
     }
 
     private fun formatDur(sec: Int): String {

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Radio streams are commonly plain HTTP; allow cleartext for playback on 2G/legacy streams -->
+    <!-- Direct user-supplied radio/HLS URLs are commonly plain HTTP on 2G/legacy streams.
+         Only system CAs are trusted; no user/debug CA is trusted. -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />

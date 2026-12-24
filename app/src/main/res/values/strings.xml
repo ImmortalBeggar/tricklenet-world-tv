@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Tricklenet World TV 🌍💦📺</string>
+    <string name="tv_media_session_channel">Tricklenet playback</string>
+    <string name="tv_media_session_channel_desc">Media controls for lockscreen, headset and TV remote</string>
 </resources>

@@ -73,6 +73,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tricklenet.tv.data.*
 import com.tricklenet.tv.companion.*
+import com.tricklenet.tv.player.PlaybackService
 import com.tricklenet.tv.service.CompanionService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -167,10 +168,8 @@ class HomeActivity : ComponentActivity() {
         dl.attach(lifecycleScope)
         lifecycleScope.launch { dl.load() }
         dlManagerRef = dl
-        val exo = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(repo.mediaDataSourceFactory()))
-            .build()
-        exo.setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
+        val exo = PlaybackService.obtain(this)
+        PlaybackService.start(this)
         player = exo
         tts = TextToSpeech(this) { status ->
             // Engine ready: pick up saved voice/pitch/rate and list voices for the TTS settings UI.
@@ -181,8 +180,17 @@ class HomeActivity : ComponentActivity() {
             }
         }
         createNotifChannel()
-        if (Build.VERSION.SDK_INT >= 33) {
-            try { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101) } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Show playback controls?")
+                .setMessage("Notifications let you pause, seek and see TTS read-aloud progress on the lockscreen. No promotional notifications are ever sent. You can turn this off in Android settings anytime.")
+                .setPositiveButton("Allow") { _, _ ->
+                    try { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101) } catch (_: Exception) {}
+                }
+                .setNegativeButton("No thanks", null)
+                .show()
         }
         val filter = IntentFilter().apply {
             addAction(TV_ACTION_PLAY_PAUSE); addAction(TV_ACTION_STOP)
@@ -889,6 +897,20 @@ class HomeActivity : ComponentActivity() {
                                     val url = "https://m.youtube.com${if (item.url.startsWith("/")) item.url else "/watch?v=${item.id}"}"
                                     ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                                 },
+                                onShare = {
+                                    val item = nowPlaying ?: return@HomeTab
+                                    val url = if (item.url.startsWith("http://") || item.url.startsWith("https://")) {
+                                        item.url
+                                    } else {
+                                        "https://www.youtube.com${if (item.url.startsWith("/")) item.url else "/watch?v=${item.id}"}"
+                                    }
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, item.title)
+                                        putExtra(Intent.EXTRA_TEXT, "${item.title}\n$url")
+                                    }
+                                    runCatching { ctx.startActivity(Intent.createChooser(send, "Share video link")) }
+                                },
                                 downloadBusy = downloadBusy,
                                 downloadProgress = downloadProgress,
                                 onDownload = { startDownload() },
@@ -1246,6 +1268,7 @@ private fun HomeTab(
     onTtsBack: () -> Unit,
     onTtsForward: () -> Unit,
     onOpenExternal: () -> Unit,
+    onShare: () -> Unit,
     downloadBusy: Boolean,
     downloadProgress: String,
     onDownload: () -> Unit,
@@ -1353,7 +1376,10 @@ private fun HomeTab(
                             enabled = showPlayer,
                             modifier = Modifier.weight(1.1f),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = if (playerPlaying) Color(0xFF1D4ED8) else Color(0xFF2563EB))
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (playerPlaying) Color(0xFF1D4ED8) else Color(0xFF2563EB),
+                                contentColor = Color.White
+                            )
                         ) {
                             Icon(if (playerPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
@@ -1372,9 +1398,15 @@ private fun HomeTab(
                             Spacer(Modifier.width(4.dp)); Text(if (isFavorite) "Saved" else "Save", maxLines = 1)
                         }
                         OutlinedButton(
-                            onClick = onOpenExternal,
+                            onClick = onShare,
                             enabled = nowPlaying != null,
                             modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) { Text("🔗 Share", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = onOpenExternal,
+                            enabled = nowPlaying != null,
+                            modifier = Modifier.weight(0.8f),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                         ) { Text("▶️ YT", maxLines = 1) }
                     }
@@ -1422,7 +1454,7 @@ private fun HomeTab(
                         onClick = onDownload,
                         enabled = nowPlaying != null && !downloadBusy,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF166534))
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF166534), contentColor = Color.White)
                     ) {
                         Text(if (downloadBusy) "⏳ Downloading…" else "⬇️ Download this video to Library (offline)")
                     }
@@ -1910,15 +1942,7 @@ private fun SettingsTab(
         } }
 
         if (mode == PlaybackMode.GSHELL_WIZARD) {
-            item { SectionCard("gshell routing wizard (newbie-friendly)") {
-                Text("1) Install Termux + gshell/tnet on a relay device (or this phone).", fontSize = 12.sp)
-                Text("2) Make sure the node can fetch YouTube (run tnet on the node).", fontSize = 12.sp)
-                Text("3) Start a simple relay endpoint that accepts ?url=... (your tnet/gshell node).", fontSize = 12.sp)
-                Text("4) Paste relay base URL below. The app will send requested media URL + low-data options.", fontSize = 12.sp)
-                OutlinedTextField(value = relayText, onValueChange = { relayText = it }, label = { Text("Relay base URL (e.g. http://100.x.x.x:8080/fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Button(onClick = { onRelayUrl(relayText) }) { Text("Save relay URL") }
-                Text("Tip: use Tailscale/gshell address. Leave blank to fall back to direct.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
-            } }
+            item { GshellSetupWizard(relayText, { relayText = it }, onRelayUrl) }
         }
 
         if (mode == PlaybackMode.COMPANION) {
@@ -2644,6 +2668,7 @@ private fun AboutTab() {
     }
 
     private fun updatePlaybackNotification(isPlaying: Boolean) {
+        if (PlaybackService.isActive) return // MediaSessionService owns the single playback notification.
         val openIntent = Intent(this, HomeActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -2685,8 +2710,7 @@ private fun AboutTab() {
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         abandonTtsAudioFocus()
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
-        try { player?.release() } catch (_: Exception) {}
-        player = null
+        // Player lives in PlaybackService: do NOT release it here, so lockscreen controls survive.
         super.onDestroy()
     }
 }

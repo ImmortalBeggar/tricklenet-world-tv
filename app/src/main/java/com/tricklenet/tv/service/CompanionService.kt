@@ -136,7 +136,7 @@ class CompanionService : Service() {
         val notif: Notification = NotificationCompat.Builder(this, NOTIF_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("📡 Tricklenet Companion server")
-            .setContentText("Listening on port ${CompanionWire.PORT} • code $secret")
+            .setContentText("Listening on port ${CompanionWire.PORT} • code hidden (open Companion tab)")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
