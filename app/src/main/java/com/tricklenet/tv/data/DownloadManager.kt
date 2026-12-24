@@ -38,6 +38,7 @@ data class DownloadJob(
     val videoPath: String = "",
     val audioPath: String = "",
     val libraryId: String = "",
+    val transcript: String = "",
 ) {
     val progress: Float get() = if (totalBytes > 0L) (bytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
     val partFiles: List<File>
@@ -95,7 +96,7 @@ class DownloadManager(
                 put("cachedBytes", j.cachedBytes); put("error", j.error)
                 put("createdAt", j.createdAt); put("updatedAt", j.updatedAt)
                 put("videoPath", j.videoPath); put("audioPath", j.audioPath)
-                put("libraryId", j.libraryId)
+                put("libraryId", j.libraryId); put("transcript", j.transcript)
                 put("playable", JSONObject().apply {
                     put("videoUrl", j.playable.videoUrl ?: "")
                     put("audioUrl", j.playable.audioUrl ?: "")
@@ -135,6 +136,7 @@ class DownloadManager(
                 videoPath = o.optString("videoPath"),
                 audioPath = o.optString("audioPath"),
                 libraryId = o.optString("libraryId"),
+                transcript = o.optString("transcript"),
             )
         }
     } catch (_: Exception) { emptyList() }
@@ -145,7 +147,7 @@ class DownloadManager(
     }
 
     /** Enqueue a new download for the exact stream the player resolved, then run it. */
-    fun enqueue(videoId: String, title: String, playable: PlayableSource, tierLabel: String): DownloadJob? {
+    fun enqueue(videoId: String, title: String, playable: PlayableSource, tierLabel: String, transcript: String = ""): DownloadJob? {
         if (playable.primaryUrl == null) return null
         val key = "$videoId|$tierLabel|${MediaDownloader.contentLengthFor(playable.primaryUrl!!)}"
         val existing = jobs.value.firstOrNull { it.key == key && it.status != DlStatus.CANCELLED }
@@ -155,7 +157,7 @@ class DownloadManager(
         val job = DownloadJob(
             key = key, videoId = videoId, title = title, tierLabel = tierLabel,
             playable = playable, status = DlStatus.QUEUED, totalBytes = plan.totalBytes,
-            videoPath = plan.videoPath, audioPath = plan.audioPath,
+            videoPath = plan.videoPath, audioPath = plan.audioPath, transcript = transcript,
         )
         jobs.value = listOf(job) + jobs.value.filterNot { it.key == key }
         scope?.launch { persist() }
@@ -213,6 +215,7 @@ class DownloadManager(
                 uploader = "",
                 playable = job.playable,
                 tierLabel = job.tierLabel,
+                transcript = job.transcript,
                 onProgress = { bytes, cachedBytes ->
                     update(key) { it.copy(bytes = bytes, totalBytes = maxOf(it.totalBytes, bytes), cachedBytes = cachedBytes) }
                 },

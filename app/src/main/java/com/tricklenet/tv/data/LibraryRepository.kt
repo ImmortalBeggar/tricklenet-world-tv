@@ -27,6 +27,8 @@ data class LibraryItem(
     val isAudio: Boolean = false,
     /** Second track (audio-only file) for a merged video+audio download; blank for single-file items. */
     val audioFile: String = "",
+    /** Saved transcript/caption text (.txt) for offline reading / TTS; blank if not chosen. */
+    val transcriptFile: String = "",
 )
 
 /**
@@ -67,6 +69,7 @@ class LibraryRepository(private val context: Context) {
                 tier = o.optString("tier"),
                 isAudio = o.optBoolean("audio", false),
                 audioFile = o.optString("audioFile"),
+                transcriptFile = o.optString("transcriptFile"),
             )
         }.filter { File(it.file).exists() && (it.audioFile.isBlank() || File(it.audioFile).exists()) }
     } catch (_: Exception) { emptyList() }
@@ -92,6 +95,7 @@ class LibraryRepository(private val context: Context) {
                 put("size", it.sizeBytes); put("createdAt", it.createdAt)
                 put("sourceUrl", it.sourceUrl); put("tier", it.tier); put("audio", it.isAudio)
                 put("audioFile", it.audioFile)
+                put("transcriptFile", it.transcriptFile)
             })
         }
         context.libraryDataStore.edit { it[itemsKey] = arr.toString() }
@@ -142,6 +146,7 @@ class LibraryRepository(private val context: Context) {
         cur.firstOrNull { it.id == id }?.let {
             runCatching { File(it.file).delete() }
             if (it.audioFile.isNotBlank()) runCatching { File(it.audioFile).delete() }
+            if (it.transcriptFile.isNotBlank()) runCatching { File(it.transcriptFile).delete() }
         }
         saveItems(cur.filterNot { it.id == id })
     }
@@ -175,6 +180,16 @@ class LibraryRepository(private val context: Context) {
         val safeKind = kind.replace(Regex("[^A-Za-z0-9_-]"), "_").take(12).ifBlank { "media" }
         return File(downloadsDir(), "TricklenetTV_${safeId}_${safeTier}_${safeKind}.$ext")
     }
+
+    /** Stable path for an offline transcript/captions text file. */
+    fun transcriptFileFor(videoId: String, tier: String): File {
+        val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "video" }
+        val safeTier = tier.replace(Regex("[^A-Za-z0-9_-]"), "_").take(28).ifBlank { "transcript" }
+        return File(downloadsDir(), "TricklenetTV_${safeId}_${safeTier}_transcript.txt")
+    }
+
+    fun readTranscript(item: LibraryItem): String =
+        item.transcriptFile.takeIf { it.isNotBlank() }?.let { runCatching { File(it).readText() }.getOrNull() }.orEmpty()
 
     fun totalDownloadsBytes(items: List<LibraryItem>): Long = items.sumOf { it.sizeBytes }
 

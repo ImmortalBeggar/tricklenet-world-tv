@@ -76,6 +76,8 @@ import com.tricklenet.tv.companion.*
 import com.tricklenet.tv.player.PlaybackService
 import com.tricklenet.tv.service.CompanionService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.lifecycleScope
@@ -103,6 +105,8 @@ class HomeActivity : ComponentActivity() {
     private var dlManagerRef: DownloadManager? = null
     private val playerStatus = mutableStateOf("")
     private val isPlayingState = mutableStateOf(false)
+    /** Desired playback state: true while playWhenReady, including buffering. */
+    private val wantsPlayState = mutableStateOf(false)
     private val isFullscreenState = mutableStateOf(false)
     private val fullscreenFillState = mutableStateOf(false)
     private val cruiseProgress = mutableFloatStateOf(0f)
@@ -169,7 +173,8 @@ class HomeActivity : ComponentActivity() {
         lifecycleScope.launch { dl.load() }
         dlManagerRef = dl
         val exo = PlaybackService.obtain(this)
-        PlaybackService.start(this)
+        // Clear any legacy notification from pre-MediaSession builds; Media3 owns playback now.
+        try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
         player = exo
         tts = TextToSpeech(this) { status ->
             // Engine ready: pick up saved voice/pitch/rate and list voices for the TTS settings UI.
@@ -252,20 +257,36 @@ class HomeActivity : ComponentActivity() {
                     }
                 }
             }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                wantsPlayState.value = playWhenReady
+                if (!playWhenReady) notifTickHandler.removeCallbacks(notifTick)
+                updatePlaybackNotification(playWhenReady)
+            }
             override fun onPlaybackStateChanged(state: Int) {
+                wantsPlayState.value = exo.playWhenReady
                 if (!playbackFailed) playerStatus.value = when (state) {
-                    Player.STATE_BUFFERING -> "Buffering..."
+                    Player.STATE_BUFFERING -> if (exo.playWhenReady) "Buffering..." else "Paused / loading"
                     Player.STATE_READY -> if (exo.isPlaying) "Playing" else "Paused / Ready"
                     Player.STATE_ENDED -> {
                         cruiseProgress.floatValue = 0f
                         if (cruiseActiveState.value) {
-                            cruiseAdvanceState.value++
-                            "🎢 Cruise: next video…"
+                            when {
+                                cruiseLoopState.value -> {
+                                    exo.seekTo(0)
+                                    exo.playWhenReady = true
+                                    "🎢 Cruise: looping current video…"
+                                }
+                                cruiseAutoAdvanceState.value -> {
+                                    cruiseAdvanceState.value++
+                                    "🎢 Cruise: next video…"
+                                }
+                                else -> "🎢 Cruise: finished (autoplay off)"
+                            }
                         } else "Playback finished"
                     }
                     else -> "Player idle"
                 }
-                updatePlaybackNotification(exo.isPlaying)
+                updatePlaybackNotification(exo.playWhenReady)
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isPlayingState.value = isPlaying
@@ -351,6 +372,17 @@ class HomeActivity : ComponentActivity() {
             var searchAge by remember { mutableStateOf(AgeFilter.ANY) }
             var cruiseItems by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
             var cruiseStart by remember { mutableStateOf(0) }
+            var showDownloadPicker by remember { mutableStateOf(false) }
+            var dlWantText by remember { mutableStateOf(true) }
+            var dlWantAudio by remember { mutableStateOf(true) }
+            var dlWantVideo by remember { mutableStateOf(false) }
+            var linkSuggestion by remember { mutableStateOf<Pair<String, String>?>(null) }
+            LaunchedEffect(preset, audioOnly, resolution) {
+                while (isActive) {
+                    linkSuggestion = LinkMeter.suggest(preset, audioOnly || resolution == ResolutionMode.AUDIO_ONLY)
+                    delay(5_000L)
+                }
+            }
             val cruiseActive by cruiseActiveState
             val cruiseAdvance by cruiseAdvanceState
 
@@ -375,6 +407,7 @@ class HomeActivity : ComponentActivity() {
                     else -> throw IllegalStateException("No playable stream URL")
                 }
                 repo.rememberPlayback(videoId, playable, profile)
+                PlaybackService.start(this@HomeActivity)
                 exo.setMediaSource(source)
                 exo.prepare()
                 exo.playWhenReady = true
@@ -393,6 +426,38 @@ class HomeActivity : ComponentActivity() {
                     if (!cruiseActiveState.value) tab = Tab.HOME
                     try {
                         val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                        val activeProfile = repo.currentProfile()
+                        // Text / TTS mode: fetch YouTube auto-generated (kind=asr) captions just-in-time,
+                        // before any Innertube metadata or media bytes, and read them with offline phone TTS.
+                        if (activeProfile.preset == "Text / TTS" && mode == PlaybackMode.DIRECT && id.isNotBlank()) {
+                            status = "Text / TTS: fetching auto-generated captions (few KB, no video)..."
+                            val text = runCatching { repo.fetchTranscript(id, asrFirst = true) }.getOrDefault("")
+                            if (text.isNotBlank() && !text.startsWith("(")) {
+                                transcriptText = text
+                                streamTitle = item.title
+                                streamDesc = ""
+                                infoText = null
+                                captionTracks = emptyList()
+                                selectedCaption = null
+                                isFavorite = repo.isFavorite(item.id)
+                                nowTitle = streamTitle
+                                nowDetail = "Text / TTS • $id (0 video/audio bytes)"
+                                showPlayer = false
+                                playerStatus.value = "Text / TTS"
+                                exo.pause(); exo.stop(); exo.clearMediaItems()
+                                lastResolvedUrl = ""
+                                lastResolvedHost = ""
+                                lastPlayable = null
+                                repo.addRecent(item)
+                                lib.addWatched(item)
+                                status = "Captions loaded (${text.length} chars, no media bytes). Reading aloud via phone TTS."
+                                startTts(text)
+                                toast("📄 Captions ready — reading aloud (0 video bytes)")
+                                loading = false
+                                return@launch
+                            }
+                            status = "No auto-captions found; falling back to audio-only stream..."
+                        }
                         // Companion mode: never resolve/fetch normal-quality streams on this phone.
                         // The friend's server fetches the lowest source and sends a tiny MPEG-TS stream.
                         if (mode == PlaybackMode.COMPANION) {
@@ -416,6 +481,7 @@ class HomeActivity : ComponentActivity() {
                             transcriptText = ""
                             nowTitle = streamTitle
                             nowDetail = "Companion ${CompanionTiers.byId(cTier).label} • ${CompanionTiers.byId(cTier).width}×${CompanionTiers.byId(cTier).height}"
+                            PlaybackService.start(this@HomeActivity)
                             exo.setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
                             exo.prepare()
                             exo.playWhenReady = true
@@ -449,10 +515,8 @@ class HomeActivity : ComponentActivity() {
                             loading = false
                             return@launch
                         }
-                        val profile = if (cruiseActiveState.value) {
-                            // Cruise is a low-data mode: always cap at 144p and skip frames.
-                            repo.currentProfile().copy(resolution = ResolutionMode.P144, frameSkip = FrameSkip.EVERY_2ND)
-                        } else repo.currentProfile()
+                        // Cruise honours the active mode/preset instead of forcing 144p + frame skip.
+                        val profile = activeProfile
                         val playable = repo.resolvePlayable(info, profile)
                         val picked = playable.primaryUrl
                         if (picked == null) {
@@ -513,7 +577,7 @@ class HomeActivity : ComponentActivity() {
                             TvLog.add("PLAY", "retrying resolve after 403")
                             try {
                                 val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                                val profile2 = if (cruiseActiveState.value) repo.currentProfile().copy(resolution = ResolutionMode.P144, frameSkip = FrameSkip.EVERY_2ND) else repo.currentProfile()
+                                val profile2 = repo.currentProfile()
                                 val info2 = repo.fetchStreams(vid)
                                 val playable2 = info2?.let { repo.resolvePlayable(it, profile2) }
                                 if (playable2?.primaryUrl != null) {
@@ -565,6 +629,7 @@ class HomeActivity : ComponentActivity() {
                     nowTitle = "Companion $videoId"
                     nowDetail = "Companion ${tier.label} • ${tier.width}×${tier.height}"
                     try {
+                        PlaybackService.start(this@HomeActivity)
                         exo.setMediaItem(MediaItem.fromUri(Uri.parse(streamUri)))
                         exo.prepare()
                         exo.playWhenReady = true
@@ -630,19 +695,82 @@ class HomeActivity : ComponentActivity() {
                 }
             }
 
-            fun startDownload() {
-                val initialPlan = lastPlayable ?: run { toast("Play a video first, then download the same stream."); return }
-                val item = nowPlaying ?: run { toast("Play a video first, then download."); return }
+            /** Downloads only the offline assets the user ticked; audio-only never fetches video bytes. */
+            fun startDownload(wantText: Boolean, wantAudio: Boolean, wantVideo: Boolean) {
+                val item = nowPlaying ?: run { toast("Play/select a video first, then download."); return }
                 val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                val tier = if (initialPlan.audioOnly) "audio" else initialPlan.label.ifBlank { "video" }
-                val job = dl.enqueue(id, streamTitle.ifBlank { item.title }, initialPlan, tier)
-                if (job == null) { toast("No playable stream to download"); return }
-                toast("📥 Added to Library → Active • reuses playback cache")
-                status = "📥 Download queued — see Library → ⬇️ Active for pause / resume."
-                tab = Tab.LIBRARY
-                librarySection = "active"
-                fullDownloadManager = false
-                cacheSize = repo.chunkCache.sizeBytes()
+                val title = streamTitle.ifBlank { item.title }
+                scope.launch {
+                    loading = true
+                    status = "Preparing offline download..."
+                    try {
+                        var transcript = transcriptText
+                        if (wantText && (transcript.isBlank() || transcript.startsWith("("))) {
+                            transcript = runCatching { repo.fetchTranscript(id, asrFirst = true) }.getOrDefault("")
+                        }
+                        val usableText = transcript.takeIf { it.isNotBlank() && !it.startsWith("(") }.orEmpty()
+                        if (!wantAudio && !wantVideo) {
+                            if (usableText.isBlank()) {
+                                toast("No captions/transcript available for this video")
+                                status = "No captions found — tick Audio or Video instead."
+                                return@launch
+                            }
+                            val tf = lib.transcriptFileFor(id, "Transcript")
+                            tf.writeText(usableText)
+                            lib.addDownload(LibraryItem(
+                                id = java.util.UUID.randomUUID().toString(),
+                                title = title, file = tf.absolutePath, sizeBytes = tf.length(),
+                                createdAt = System.currentTimeMillis(),
+                                sourceUrl = "https://www.youtube.com/watch?v=$id",
+                                tier = "Transcript", isAudio = false, transcriptFile = tf.absolutePath,
+                            ))
+                            toast("📄 Transcript saved offline")
+                            status = "📄 Transcript saved (${formatBytes(tf.length())}) to Library → Downloads."
+                            tab = Tab.LIBRARY
+                            librarySection = "downloads"
+                            return@launch
+                        }
+                        val directUrl = if (item.url.startsWith("http") && repo.extractVideoId(item.url) == null) item.url else null
+                        val info = if (directUrl != null) {
+                            StreamInfo(directUrl, directUrl, title)
+                        } else {
+                            repo.fetchStreams(id)
+                        }
+                        if (info == null) {
+                            status = "Could not resolve streams for download. ${repo.resolveDiagnostics()}"
+                            toast(status)
+                            return@launch
+                        }
+                        val profile = repo.currentProfile()
+                        val adjusted = profile.copy(
+                            audioOnly = !wantVideo,
+                            resolution = if (wantVideo) {
+                                if (profile.resolution == ResolutionMode.AUDIO_ONLY) ResolutionMode.P144 else profile.resolution
+                            } else ResolutionMode.AUDIO_ONLY,
+                        )
+                        val playable = repo.resolvePlayable(info, adjusted)
+                        if (playable.primaryUrl == null) {
+                            status = if (wantAudio) "No audio-only stream available for this video." else "No video stream found."
+                            toast(status)
+                            return@launch
+                        }
+                        val tier = if (!wantVideo) "audio" else playable.label.ifBlank { "video" } +
+                            (if (wantAudio) "" else " (video)")
+                        val job = dl.enqueue(id, title, playable, tier, usableText)
+                        if (job == null) { toast("No playable stream to download"); return@launch }
+                        toast("📥 Added to Library → Active • reuses playback cache")
+                        status = "📥 Download queued (${tier}${if (usableText.isNotBlank()) " + text" else ""}) — see Library → ⬇️ Active for pause / resume."
+                        tab = Tab.LIBRARY
+                        librarySection = "active"
+                        fullDownloadManager = false
+                        cacheSize = repo.chunkCache.sizeBytes()
+                    } catch (e: Exception) {
+                        status = "Download prepare failed: ${e.message?.take(120)}"
+                        toast(status)
+                    } finally {
+                        loading = false
+                    }
+                }
             }
 
             /** Plays already downloaded bytes from .part files while a download is paused or failed. */
@@ -654,6 +782,7 @@ class HomeActivity : ComponentActivity() {
                 } else {
                     MergingMediaSource(*valid.map { buildSource(Uri.fromFile(it).toString()) }.toTypedArray())
                 }
+                PlaybackService.start(this@HomeActivity)
                 exo.setMediaSource(source)
                 exo.prepare()
                 exo.playWhenReady = true
@@ -703,14 +832,39 @@ class HomeActivity : ComponentActivity() {
                 }
                 if (cruiseOn && cruiseItems.isNotEmpty()) {
                     val cruiseProgressValue by cruiseProgress
+                    val cruiseAuto by cruiseAutoAdvanceState
+                    val cruiseLoop by cruiseLoopState
+                    val activeModeLabel = buildString {
+                        append(when {
+                            preset == "Text / TTS" -> "📄 Text / TTS"
+                            audioOnly || resolution == ResolutionMode.AUDIO_ONLY -> "🎵 Audio only"
+                            preset == "Tricklenet 💦" -> "💦 Trickle"
+                            preset == "Normal" -> "⚡ Normal"
+                            else -> "📺 144p (2G)"
+                        })
+                        append(" • ${resolution.label} • ${renderMode.label}")
+                    }
                     CruiseScreen(
                         items = cruiseItems,
                         exo = exo,
                         playerStatus = playerStatus.value,
                         isPlaying = isPlayingState.value,
+                        wantsPlay = wantsPlayState.value,
                         progress = cruiseProgressValue,
                         startIndex = cruiseStart,
                         advanceTick = cruiseAdvance,
+                        autoAdvance = cruiseAuto,
+                        loopCurrent = cruiseLoop,
+                        activeModeLabel = activeModeLabel,
+                        transcriptText = transcriptText,
+                        onToggleAutoAdvance = {
+                            cruiseAutoAdvanceState.value = !cruiseAutoAdvanceState.value
+                            if (cruiseAutoAdvanceState.value) cruiseLoopState.value = false
+                        },
+                        onToggleLoop = {
+                            cruiseLoopState.value = !cruiseLoopState.value
+                            if (cruiseLoopState.value) cruiseAutoAdvanceState.value = false
+                        },
                         onPlayIndex = { idx ->
                             val it = cruiseItems.getOrNull(idx)
                             if (it != null && (nowPlaying?.id != it.id || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) {
@@ -719,7 +873,7 @@ class HomeActivity : ComponentActivity() {
                             }
                         },
                         onTogglePlayPause = {
-                            if (exo.isPlaying) exo.pause() else if (exo.playbackState != Player.STATE_IDLE) exo.play()
+                            if (exo.playWhenReady) exo.pause() else if (exo.playbackState != Player.STATE_IDLE) exo.play()
                         },
                         onExit = {
                             cruiseActiveState.value = false
@@ -765,6 +919,7 @@ class HomeActivity : ComponentActivity() {
                             },
                             actions = {
                                 val dataSaverLabel = when {
+                                    preset == "Text / TTS" -> "📄 Text/TTS"
                                     preset == "Tricklenet 💦" -> "💦 Tricklenet"
                                     audioOnly || resolution == ResolutionMode.AUDIO_ONLY -> "🎧 Audio only"
                                     preset == "2G" -> "📶 2G saver"
@@ -820,12 +975,29 @@ class HomeActivity : ComponentActivity() {
                             overflow = TextOverflow.Ellipsis,
                             color = Color(0xFF9BE7A8)
                         )
+                        // Advisory only from measured cache-miss throughput; never auto-upgrades.
+                        linkSuggestion?.let { (msg, suggestedPreset) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(msg, fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    scope.launch { repo.applyPreset(suggestedPreset); status = "Mode applied: $suggestedPreset" }
+                                    linkSuggestion = null
+                                }) { Text("Apply", fontSize = 11.sp) }
+                                TextButton(onClick = { linkSuggestion = null }) { Text("✖", fontSize = 11.sp) }
+                            }
+                        }
 
                         when (tab) {
                             Tab.HOME -> HomeTab(
+                                preset = preset,
+                                onApplyPreset = { name -> scope.launch { repo.applyPreset(name); status = "Mode: $name" } },
                                 showPlayer = showPlayer,
                                 exo = exo,
-                                playerPlaying = isPlayingState.value,
+                                playerPlaying = wantsPlayState.value,
+                                playerStateText = playerStatus.value,
                                 nowPlaying = nowPlaying,
                                 streamTitle = streamTitle,
                                 streamDesc = streamDesc,
@@ -875,7 +1047,9 @@ class HomeActivity : ComponentActivity() {
                                         transcriptLoading = true
                                         status = "Fetching full transcript${if (track!=null) " (${track.label})" else ""}..."
                                         val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                                        transcriptText = repo.fetchTranscript(id, track)
+                                        // Just-in-time timedtext (auto-generated kind=asr) first: a few KB,
+                                        // no heavy Innertube metadata fetch; metadata tracks only if that fails.
+                                        transcriptText = repo.fetchTranscript(id, track, asrFirst = true)
                                         transcriptLoading = false
                                         status = if (transcriptText.startsWith("(")) "Transcript not available" else "Transcript loaded (${transcriptText.length} chars)"
                                     }
@@ -884,9 +1058,24 @@ class HomeActivity : ComponentActivity() {
                                 ttsPaused = ttsPaused,
                                 ttsActive = ttsActive.value,
                                 onReadAloud = {
-                                    val text = transcriptText.ifBlank { streamDesc }
-                                    if (text.isBlank()) { toast("No transcript/description to read") }
-                                    else { startTts(text); toast("🔊 Reading via phone TTS (offline engine)") }
+                                    val item = nowPlaying
+                                    if (transcriptText.isBlank() && item != null) {
+                                        scope.launch {
+                                            transcriptLoading = true
+                                            status = "Fetching auto-generated captions for read-aloud..."
+                                            val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                                            val text = runCatching { repo.fetchTranscript(id, asrFirst = true) }.getOrDefault("")
+                                            transcriptLoading = false
+                                            if (text.isNotBlank() && !text.startsWith("(")) transcriptText = text
+                                            val speak = transcriptText.ifBlank { streamDesc }
+                                            if (speak.isBlank()) toast("No transcript/description to read")
+                                            else { startTts(speak); toast("🔊 Reading via phone TTS (offline engine)") }
+                                        }
+                                    } else {
+                                        val text = transcriptText.ifBlank { streamDesc }
+                                        if (text.isBlank()) { toast("No transcript/description to read") }
+                                        else { startTts(text); toast("🔊 Reading via phone TTS (offline engine)") }
+                                    }
                                 },
                                 onPauseResumeTts = { if (ttsPaused) resumeTts() else pauseTts() },
                                 onStopReadAloud = { stopTts(); toast("TTS stopped") },
@@ -913,12 +1102,27 @@ class HomeActivity : ComponentActivity() {
                                 },
                                 downloadBusy = downloadBusy,
                                 downloadProgress = downloadProgress,
-                                onDownload = { startDownload() },
+                                onDownload = {
+                                    if (nowPlaying == null) toast("Play/select a video first, then download.")
+                                    else {
+                                        dlWantText = true
+                                        dlWantAudio = preset != "Text / TTS"
+                                        dlWantVideo = preset == "Normal"
+                                        showDownloadPicker = true
+                                    }
+                                },
                                 lastResolvedUrl = lastResolvedUrl,
                                 repo = repo,
                                 recents = recents,
                                 onPlay = { playItem(it) },
-                                onStartCruise = { startCruise() }
+                                onStartCruise = { startCruise() },
+                                onStopPlayback = {
+                                    exo.pause()
+                                    exo.stop()
+                                    exo.clearMediaItems()
+                                    showPlayer = false
+                                    playerStatus.value = "Stopped"
+                                }
                             )
                             Tab.SEARCH -> SearchTab(
                                 query = query,
@@ -986,6 +1190,7 @@ class HomeActivity : ComponentActivity() {
                                         } else {
                                             buildSource(videoUri)
                                         }
+                                        PlaybackService.start(this@HomeActivity)
                                         exo.setMediaSource(src)
                                         exo.prepare()
                                         exo.playWhenReady = true
@@ -1154,6 +1359,48 @@ class HomeActivity : ComponentActivity() {
                         }
                     }
                 }
+                if (showDownloadPicker) {
+                    AlertDialog(
+                        onDismissRequest = { showDownloadPicker = false },
+                        title = { Text("⬇️ What to save offline?") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Tick only what you need — unchecked parts download 0 bytes.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = dlWantText, onCheckedChange = { dlWantText = it })
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("📄 Transcript / captions", fontSize = 13.sp)
+                                        Text("Auto-generated (kind=asr) text, few KB, readable & TTS offline", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = dlWantAudio, onCheckedChange = { dlWantAudio = it })
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("🎵 Audio only", fontSize = 13.sp)
+                                        Text("Compact Opus/audio stream — never pulls video bytes", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = dlWantVideo, onCheckedChange = {
+                                        dlWantVideo = it
+                                        if (it) dlWantAudio = true
+                                    })
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("🎬 Video", fontSize = 13.sp)
+                                        Text("Uses current resolution (e.g. 144p/360p); muxed streams include audio", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showDownloadPicker = false
+                                startDownload(dlWantText, dlWantAudio, dlWantVideo)
+                            }) { Text("Download") }
+                        },
+                        dismissButton = { TextButton(onClick = { showDownloadPicker = false }) { Text("Cancel") } }
+                    )
+                }
               }
             }
         }
@@ -1240,9 +1487,13 @@ class HomeActivity : ComponentActivity() {
 
 @Composable
 private fun HomeTab(
+    preset: String,
+    onApplyPreset: (String) -> Unit,
     showPlayer: Boolean,
     exo: ExoPlayer,
+    /** Desired play/pause state (playWhenReady), so buffering is still pausable. */
     playerPlaying: Boolean,
+    playerStateText: String,
     nowPlaying: VideoItem?,
     streamTitle: String,
     streamDesc: String,
@@ -1277,6 +1528,7 @@ private fun HomeTab(
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
     onStartCruise: () -> Unit,
+    onStopPlayback: () -> Unit,
 ) {
     val context = LocalContext.current
     val dateLabel = remember(nowPlaying?.publishedAt, nowPlaying?.published, infoText?.publishedAt, infoText?.published) {
@@ -1298,7 +1550,20 @@ private fun HomeTab(
                     Text("🎢 Cruise", fontSize = 12.sp)
                 }
             }
-            Text("Cruise = reels-style swipe flow using the lowest data, one video at a time (no prefetch).", fontSize = 10.sp, color = Color(0xFF64748B))
+            Text("Cruise = reels-style swipe flow; autoplay / loop / active mode. One video at a time (no prefetch).", fontSize = 10.sp, color = Color(0xFF64748B))
+        }
+        item {
+            Text("Quick mode (equally useful on 2G and fast Wi-Fi)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color(0xFF9BE7A8))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                listOf(
+                    "Text / TTS" to "📄 Text/TTS",
+                    "Audio only" to "🎵 Audio",
+                    "2G" to "📺 144p",
+                    "Tricklenet 💦" to "💦 Trickle",
+                ).forEach { (name, label) ->
+                    FilterChip(selected = preset == name, onClick = { onApplyPreset(name) }, label = { Text(label, fontSize = 11.sp) })
+                }
+            }
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF121B2E)), shape = RoundedCornerShape(14.dp)) {
@@ -1364,16 +1629,27 @@ private fun HomeTab(
                             Text("🗓️ Publish date not found for this video/source.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                         }
                     }
+                    val controlsEnabled = showPlayer && (exo.mediaItemCount > 0 || exo.playbackState != Player.STATE_IDLE)
+                    val isBuffering = playerStateText.contains("Buffering", ignoreCase = true) ||
+                        (controlsEnabled && exo.playbackState == Player.STATE_BUFFERING)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AssistChip(onClick = {}, label = { Text(if (playerPlaying) "● Playing" else "● Paused/Ready") })
+                        AssistChip(onClick = {}, label = {
+                            Text(
+                                when {
+                                    isBuffering && playerPlaying -> "● Buffering..."
+                                    playerPlaying -> "● Playing"
+                                    else -> "● Paused/Ready"
+                                }
+                            )
+                        })
                         AssistChip(onClick = {}, label = { Text(if (audioOnly) "Audio-only" else "Video") })
                     }
-                    PlaybackSeekBar(exo = exo, showPlayer = showPlayer)
+                    PlaybackSeekBar(exo = exo, showPlayer = controlsEnabled, buffering = isBuffering && playerPlaying)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition - 15_000L).coerceIn(0L, d)) }, enabled = showPlayer, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("-15s") }
+                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition - 15_000L).coerceIn(0L, d)) }, enabled = controlsEnabled, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("-15s") }
                         Button(
-                            onClick = { if (exo.isPlaying) exo.pause() else exo.play() },
-                            enabled = showPlayer,
+                            onClick = { if (exo.playWhenReady) exo.pause() else exo.play() },
+                            enabled = controlsEnabled,
                             modifier = Modifier.weight(1.1f),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -1385,7 +1661,12 @@ private fun HomeTab(
                             Spacer(Modifier.width(4.dp))
                             Text(if (playerPlaying) "Pause" else "Play", maxLines = 1)
                         }
-                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition + 15_000L).coerceIn(0L, d)) }, enabled = showPlayer, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("+15s") }
+                        OutlinedButton(onClick = { val d = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE; exo.seekTo((exo.currentPosition + 15_000L).coerceIn(0L, d)) }, enabled = controlsEnabled, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)) { Text("+15s") }
+                        OutlinedButton(
+                            onClick = onStopPlayback,
+                            enabled = controlsEnabled,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) { Text("■", maxLines = 1) }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
@@ -1711,7 +1992,7 @@ internal fun formatBytes(b: Long): String = when {
 }
 
 @Composable
-private fun PlaybackSeekBar(exo: ExoPlayer, showPlayer: Boolean) {
+private fun PlaybackSeekBar(exo: ExoPlayer, showPlayer: Boolean, buffering: Boolean = false) {
     var pos by remember { mutableLongStateOf(0L) }
     var dur by remember { mutableLongStateOf(0L) }
     var buffered by remember { mutableLongStateOf(0L) }
@@ -1748,6 +2029,12 @@ private fun PlaybackSeekBar(exo: ExoPlayer, showPlayer: Boolean) {
                 },
                 valueRange = 0f..safeDur.toFloat(),
                 enabled = showPlayer
+            )
+        } else if (buffering) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp),
+                color = Color(0xFF7DD3FC),
+                trackColor = Color(0xFF1E293B),
             )
         } else {
             LinearProgressIndicator(
@@ -1925,11 +2212,11 @@ private fun SettingsTab(
 
         item { SectionCard("Preset (quick setup)") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                listOf("Normal", "2G", "Tricklenet 💦").forEach { p ->
+                listOf("Text / TTS", "Audio only", "2G", "Normal", "Tricklenet 💦").forEach { p ->
                     FilterChip(selected = preset == p, onClick = { onApplyPreset(p) }, label = { Text(p) })
                 }
             }
-            Text("2G is default. Tricklenet 💦 = max data saving (audio/unicode/skip).", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("Text/TTS = auto-captions (kind=asr) + phone TTS, 0 media bytes. 2G = 144p default. Normal = 360p on fast networks. Tricklenet 💦 = max data saving. Any setting below is editable per need.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         } }
 
         item { SectionCard("Playback mode (3 ways)") {
@@ -2312,9 +2599,11 @@ private fun AboutTab() {
     private val ttsVoiceNames = mutableListOf<String>()
     /** Bumped on every TTS (re)start/seek/stop so delayed "next chunk" runnables can detect staleness. */
     private var ttsEpoch: Int = 0
-    /** Cruise (reels-style) mode: low-data-only browsing state shared with the player listener. */
+    /** Cruise (reels-style) mode state shared with the player listener. */
     private val cruiseActiveState = mutableStateOf(false)
     private val cruiseAdvanceState = mutableIntStateOf(0)
+    private val cruiseAutoAdvanceState = mutableStateOf(true)
+    private val cruiseLoopState = mutableStateOf(false)
     /** Bumped whenever the voice list is refreshed, so Compose recomposes the TTS voice chips. */
     private val ttsVoicesVersion = mutableIntStateOf(0)
     /** Audio focus held only while TTS is speaking; ducked so notifications/maps are not drowned out. */
@@ -2667,41 +2956,12 @@ private fun AboutTab() {
         try { NotificationManagerCompat.from(this).notify(TTS_NOTIF_ID, notif) } catch (_: SecurityException) {}
     }
 
-    private fun updatePlaybackNotification(isPlaying: Boolean) {
-        if (PlaybackService.isActive) return // MediaSessionService owns the single playback notification.
-        val openIntent = Intent(this, HomeActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val openPi = PendingIntent.getActivity(this, 10, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val playPauseIntent = Intent(TV_ACTION_PLAY_PAUSE).setPackage(packageName)
-        val stopIntent = Intent(TV_ACTION_STOP).setPackage(packageName)
-        val playPausePi = PendingIntent.getBroadcast(this, 11, playPauseIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val stopPi = PendingIntent.getBroadcast(this, 12, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val actionIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val backIntent = Intent(TV_ACTION_BACK_15).setPackage(packageName)
-        val backPi = PendingIntent.getBroadcast(this, 6, backIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val fwdIntent = Intent(TV_ACTION_FORWARD_15).setPackage(packageName)
-        val fwdPi = PendingIntent.getBroadcast(this, 7, fwdIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val actionText = if (isPlaying) "Pause" else "Play"
-        val pos = player?.currentPosition ?: 0L
-        val dur = player?.duration?.takeIf { it > 0 } ?: -1L
-        val progressText = if (dur > 0) "${formatMs(pos)} / ${formatMs(dur)}" else formatMs(pos)
-        val notif = NotificationCompat.Builder(this, TV_NOTIF_CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(nowTitle.ifBlank { "Tricklenet World TV" })
-            .setContentText((nowDetail.ifBlank { if (isPlaying) "Playing" else "Paused" }) + " • " + progressText)
-            .setSubText(playerStatus.value.take(60))
-            .setContentIntent(openPi)
-            .setOngoing(isPlaying)
-            .addAction(android.R.drawable.ic_media_rew, "-15s", backPi)
-            .addAction(actionIcon, actionText, playPausePi)
-            .addAction(android.R.drawable.ic_media_ff, "+15s", fwdPi)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
-            .setOnlyAlertOnce(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
-        try { NotificationManagerCompat.from(this).notify(TV_NOTIF_ID, notif) } catch (_: SecurityException) {}
-    }
+    /**
+     * Playback notifications are owned by Media3's MediaNotificationManager inside
+     * [PlaybackService] (MediaSessionService + DefaultMediaNotificationProvider).
+     * Legacy notification broadcasts are no longer emitted; TTS keeps its own notification.
+     */
+    private fun updatePlaybackNotification(@Suppress("UNUSED_PARAMETER") isPlaying: Boolean) = Unit
 
 
     override fun onDestroy() {

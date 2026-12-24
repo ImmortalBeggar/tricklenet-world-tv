@@ -274,9 +274,11 @@ class CachedStreamDataSource(
         var left = skip
         val buf = ByteArray(16 * 1024)
         while (left > 0) {
+            val t0 = System.nanoTime()
             val n = network.read(buf, 0, minOf(left, buf.size))
             if (n == C.RESULT_END_OF_INPUT || n <= 0) break
             tee!!.write(buf, 0, n)
+            LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
             left -= n
         }
         val result = (netLen - skip).coerceAtLeast(0L)
@@ -294,9 +296,12 @@ class CachedStreamDataSource(
             return n
         }
         val t = tee ?: return network.read(buffer, offset, length)
+        val t0 = System.nanoTime()
         val n = network.read(buffer, offset, length)
-        if (n > 0) t.write(buffer, offset, n)
-        else if (n == C.RESULT_END_OF_INPUT) t.finish(eof = true)
+        if (n > 0) {
+            t.write(buffer, offset, n)
+            LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
+        } else if (n == C.RESULT_END_OF_INPUT) t.finish(eof = true)
         return n
     }
 

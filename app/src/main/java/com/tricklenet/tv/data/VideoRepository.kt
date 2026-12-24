@@ -438,6 +438,31 @@ val tricklenetProfile = ContentProfile(
     audioCodec = AudioCodecPref.OPUS_16K,
 )
 
+val audioOnlyProfile = ContentProfile(
+    preset = "Audio only",
+    mode = PlaybackMode.DIRECT,
+    captions = Captions.OFF,
+    audioOnly = true,
+    resolution = ResolutionMode.AUDIO_ONLY,
+    renderMode = RenderMode.NORMAL,
+    frameSkip = FrameSkip.NONE,
+    speed = 1.0f,
+    audioCodec = AudioCodecPref.OPUS_16K,
+)
+
+/** Text-first mode: YouTube auto-generated (kind=asr) captions + phone TTS, no video/audio bytes. */
+val captionAsrProfile = ContentProfile(
+    preset = "Text / TTS",
+    mode = PlaybackMode.DIRECT,
+    captions = Captions.on("en"),
+    audioOnly = true,
+    resolution = ResolutionMode.AUDIO_ONLY,
+    renderMode = RenderMode.UNICODE,
+    frameSkip = FrameSkip.EVERY_4TH,
+    speed = 1.0f,
+    audioCodec = AudioCodecPref.OPUS_16K,
+)
+
 data class VideoItem(
     val id: String,
     val title: String,
@@ -1206,6 +1231,8 @@ class VideoRepository(private val context: Context) {
         val p = when (name) {
             "Normal" -> normalProfile
             "Tricklenet 💦" -> tricklenetProfile
+            "Text / TTS" -> captionAsrProfile
+            "Audio only" -> audioOnlyProfile
             else -> twoGProfile
         }
         context.videoDataStore.edit {
@@ -1825,8 +1852,8 @@ class VideoRepository(private val context: Context) {
         val maxH = pref.resolution.maxHeight.takeIf { it > 0 } ?: 360
 
         if (wantsAudioOnly) {
-            // Prefer a compact adaptive audio stream; fall back to any video URL if needed.
-            return PlayableSource(videoUrl = null, audioUrl = audio ?: info.videoUrl, audioOnly = true, label = "Audio")
+            // Never pull video bytes in audio-only mode (even as a fallback).
+            return PlayableSource(videoUrl = null, audioUrl = audio, audioOnly = true, label = "Audio")
         }
 
         // 1) Progressive/muxed video+audio that fits the requested height.
@@ -2023,7 +2050,16 @@ class VideoRepository(private val context: Context) {
         null
     }
 
-    suspend fun fetchTranscript(videoIdOrUrl: String, preferred: CaptionTrack? = null): String = withContext(Dispatchers.IO) {
+    /**
+     * Fetches caption text (manual or YouTube auto-generated `kind=asr`).
+     * With [asrFirst] the just-in-time timedtext endpoints are tried before any stream or
+     * metadata fetch, so text-first / low-data playback never pays for video or audio bytes.
+     */
+    suspend fun fetchTranscript(
+        videoIdOrUrl: String,
+        preferred: CaptionTrack? = null,
+        asrFirst: Boolean = false,
+    ): String = withContext(Dispatchers.IO) {
         fun cleanText(s: String): String = s
             .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
             .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
@@ -2105,8 +2141,16 @@ class VideoRepository(private val context: Context) {
         val videoId = extractVideoId(videoIdOrUrl) ?: videoIdOrUrl
         val candidates = mutableListOf<String>()
 
+        // 0) Just-in-time ASR / manual timedtext: a few KB, no Innertube metadata or media fetch.
+        if (asrFirst) {
+            candidates.add("https://www.youtube.com/api/timedtext?v=$videoId&kind=asr&lang=en&fmt=json3")
+            candidates.add("https://www.youtube.com/api/timedtext?v=$videoId&kind=asr&lang=en&fmt=srv3")
+            candidates.add("https://www.youtube.com/api/timedtext?v=$videoId&lang=en&fmt=json3")
+            candidates.add("https://www.youtube.com/api/timedtext?v=$videoId&lang=en&fmt=srv3")
+        }
+
         // 1) preferred track
-        if (preferred != null && preferred.url.isNotBlank()) {
+        if (!asrFirst && preferred != null && preferred.url.isNotBlank()) {
             val base = preferred.url
             if (base.contains("youtube.com/api/timedtext")) {
                 val clean = base.replace(Regex("([&?])fmt=[^&]*"), "").trimEnd('&')
@@ -2118,18 +2162,20 @@ class VideoRepository(private val context: Context) {
             }
         }
 
-        // 2) all caption tracks from metadata
-        val info = runCatching { fetchVideoInfoOnly(videoId) }.getOrNull()
-        val tracks = info?.captions.orEmpty()
-        for (track in tracks) {
-            val base = track.url
-            if (base.isBlank()) continue
-            if (base.contains("youtube.com/api/timedtext")) {
-                val clean = base.replace(Regex("([&?])fmt=[^&]*"), "").trimEnd('&')
-                candidates.add(clean + (if (clean.contains("?")) "&" else "?") + "fmt=json3")
-                candidates.add(clean + (if (clean.contains("?")) "&" else "?") + "fmt=srv3")
-                candidates.add(clean)
-            } else candidates.add(base)
+        // 2) all caption tracks from metadata (skipped in asrFirst to avoid a heavy metadata fetch)
+        if (!asrFirst) {
+            val info = runCatching { fetchVideoInfoOnly(videoId) }.getOrNull()
+            val tracks = info?.captions.orEmpty()
+            for (track in tracks) {
+                val base = track.url
+                if (base.isBlank()) continue
+                if (base.contains("youtube.com/api/timedtext")) {
+                    val clean = base.replace(Regex("([&?])fmt=[^&]*"), "").trimEnd('&')
+                    candidates.add(clean + (if (clean.contains("?")) "&" else "?") + "fmt=json3")
+                    candidates.add(clean + (if (clean.contains("?")) "&" else "?") + "fmt=srv3")
+                    candidates.add(clean)
+                } else candidates.add(base)
+            }
         }
 
         // 3) manual timedtext fallbacks (common YouTube pattern)

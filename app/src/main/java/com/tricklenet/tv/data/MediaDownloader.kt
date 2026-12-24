@@ -282,7 +282,9 @@ object MediaDownloader {
         return Plan(
             videoKey = if (!single && v != null) cache.keyFor(v, videoId).orEmpty() else "",
             audioKey = (if (single) singleUrl else a)?.let { cache.keyFor(it, videoId) }.orEmpty(),
-            totalBytes = listOfNotNull(v, a).sumOf { contentLengthFor(it).coerceAtLeast(0L) },
+            // Audio-only jobs must never count (or fetch) video bytes.
+            totalBytes = (if (single) listOfNotNull(singleUrl) else listOfNotNull(v, a))
+                .sumOf { contentLengthFor(it).coerceAtLeast(0L) },
             videoPath = if (!single && v != null) fileFor(repo, videoId, tierLabel, "video", v).absolutePath else "",
             audioPath = fileFor(repo, videoId, tierLabel, "audio", (if (single) singleUrl else a) ?: "").takeIf {
                 (if (single) singleUrl else a) != null
@@ -311,6 +313,7 @@ object MediaDownloader {
         uploader: String,
         playable: PlayableSource,
         tierLabel: String,
+        transcript: String = "",
         onProgress: (bytes: Long, cachedBytes: Long) -> Unit = { _, _ -> },
         pause: () -> Boolean = { false },
         cancel: () -> Boolean = { false },
@@ -350,16 +353,24 @@ object MediaDownloader {
                 }
             }
             val primary = videoFile ?: audioFile ?: return@withContext Result(false, error = "Nothing saved")
+            val transcriptFile = if (transcript.isNotBlank() && !transcript.startsWith("(")) {
+                val tf = repo.transcriptFileFor(videoId, tierLabel)
+                runCatching { tf.writeText(transcript) }
+                tf.absolutePath
+            } else ""
             val item = LibraryItem(
                 id = UUID.randomUUID().toString(),
                 title = title.ifBlank { "Saved video" },
                 file = primary.absolutePath,
-                sizeBytes = total,
+                sizeBytes = total + if (transcriptFile.isNotBlank()) File(transcriptFile).length() else 0L,
                 createdAt = System.currentTimeMillis(),
                 sourceUrl = "https://www.youtube.com/watch?v=$videoId",
-                tier = tierLabel + if (audioFile != null && videoFile != null) " • +audio" else "",
+                tier = tierLabel +
+                    (if (audioFile != null && videoFile != null) " • +audio" else "") +
+                    (if (transcriptFile.isNotBlank()) " • +text" else ""),
                 isAudio = playable.audioOnly || videoFile == null,
                 audioFile = if (videoFile != null) (audioFile?.absolutePath ?: "") else "",
+                transcriptFile = transcriptFile,
             )
             repo.addDownload(item)
             TvLog.add("DOWNLOAD", "saved '${title.take(30)}' bytes=$total cacheReused=$reused")

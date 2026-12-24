@@ -7,6 +7,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +39,7 @@ internal fun DownloadsTab(
     onClearCache: () -> Unit,
 ) {
     val active = jobs.filter { it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED }
+    var expandedTranscript by remember { mutableStateOf<Pair<String, String>?>(null) }
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(Color(0xFF0B1220)),
         contentPadding = PaddingValues(12.dp),
@@ -124,15 +129,31 @@ internal fun DownloadsTab(
             }
         }
         items(saved, key = { it.id }) { item ->
+            val textOnly = item.file.endsWith(".txt", ignoreCase = true)
             DlSectionCard(item.title) {
-                Text("${if (item.isAudio) "🎧 Audio" else "📺 Video"} • ${item.tier} • ${dlFormatBytes(item.sizeBytes)}",
+                Text("${if (textOnly) "📄 Transcript" else if (item.isAudio) "🎧 Audio" else "📺 Video"} • ${item.tier} • ${dlFormatBytes(item.sizeBytes)}",
                     fontSize = 11.sp, color = Color(0xFF9FB0C9))
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    DlActionPill("▶️ Play offline") { onPlaySaved(item) }
+                    if (!textOnly) DlActionPill("▶️ Play offline") { onPlaySaved(item) }
+                    if (item.transcriptFile.isNotBlank()) {
+                        DlActionPill(if (expandedTranscript?.first == item.id) "▴ Hide text" else "📄 Read text") {
+                            expandedTranscript = if (expandedTranscript?.first == item.id) null else {
+                                val txt = runCatching { java.io.File(item.transcriptFile).readText() }.getOrDefault("(could not read transcript)")
+                                item.id to txt
+                            }
+                        }
+                    }
                     DlActionPill("🗑 Delete") { onDeleteSaved(item) }
+                }
+                if (expandedTranscript?.first == item.id) {
+                    Text(
+                        expandedTranscript?.second.orEmpty(),
+                        fontSize = 11.sp, color = Color(0xFFD7E2F2), maxLines = 10,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
