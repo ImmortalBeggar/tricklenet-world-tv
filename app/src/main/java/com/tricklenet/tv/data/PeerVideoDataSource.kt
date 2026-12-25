@@ -28,6 +28,23 @@ class PeerVideoDataSource : BaseDataSource(false) {
     private var uri: Uri? = null
     private var closed = false
     private var bytesRead = 0L
+    private var openedAtMs = 0L
+
+    companion object {
+        /** Latest server handshake line ("OK|title|w|h|fps|audio"), published for status UI. */
+        @Volatile @JvmField var lastHandshake: String = ""
+        @Volatile @JvmField var lastMeasuredKbps: Double = 0.0
+        @Volatile @JvmField var lastError: String = ""
+
+        /** Human-readable real format + measured throughput, or null before handshake. */
+        fun statusSummary(): String? {
+            val hs = lastHandshake.split('|')
+            if (hs.size < 6 || hs[0] != "OK") return null
+            val w = hs[2]; val h = hs[3]; val fps = hs[4]; val audio = hs[5] == "1"
+            val kbps = if (lastMeasuredKbps > 0.0) String.format(java.util.Locale.US, "%.1f", lastMeasuredKbps) else "…"
+            return "Companion live: ${w}×${h} @ ${fps} fps, ${if (audio) "audio+video" else "video only"} • measured $kbps kbps"
+        }
+    }
 
     override fun open(dataSpec: DataSpec): Long {
         closeInternal()
@@ -44,6 +61,10 @@ class PeerVideoDataSource : BaseDataSource(false) {
         // allow query overrides: videoId can be a full id, tier comes from settings
         bytesRead = 0
         closed = false
+        openedAtMs = android.os.SystemClock.elapsedRealtime()
+        lastHandshake = ""
+        lastMeasuredKbps = 0.0
+        lastError = ""
         val s = Socket()
         try {
             s.connect(InetSocketAddress(host, port), 8000)
@@ -55,8 +76,9 @@ class PeerVideoDataSource : BaseDataSource(false) {
             out.flush()
             val inp = BufferedInputStream(s.getInputStream(), 32 * 1024)
             val line = CompanionWire.readLine(inp) ?: throw IOException("Companion server closed the connection")
-            if (line.startsWith("ERR|")) throw IOException("Companion: ${line.removePrefix("ERR|").take(160)}")
+            if (line.startsWith("ERR|")) { lastError = line.removePrefix("ERR|"); throw IOException("Companion: ${line.removePrefix("ERR|").take(160)}") }
             if (!line.startsWith("OK|")) throw IOException("Companion: unexpected handshake: ${line.take(80)}")
+            lastHandshake = line
             socket = s
             input = inp
             transferStarted(dataSpec)
@@ -73,11 +95,21 @@ class PeerVideoDataSource : BaseDataSource(false) {
         val inp = input ?: throw IOException("Companion: not open")
         return try {
             val n = inp.read(buffer, offset, length)
-            if (n == -1) C.RESULT_END_OF_INPUT else { bytesRead += n; bytesTransferred(n); n }
+            if (n == -1) C.RESULT_END_OF_INPUT else {
+                bytesRead += n
+                val elapsedMs = android.os.SystemClock.elapsedRealtime() - openedAtMs
+                if (elapsedMs >= 400L) {
+                    lastMeasuredKbps = bytesRead * 8.0 / elapsedMs
+                }
+                bytesTransferred(n)
+                n
+            }
         } catch (e: SocketTimeoutException) {
             // No data for 30s: tell ExoPlayer to retry the open (reconnect / server may be restarting).
+            lastError = "stream timed out"
             throw IOException("Companion stream timed out", e)
         } catch (e: IOException) {
+            if (!closed) lastError = e.message ?: "io error"
             if (closed) C.RESULT_END_OF_INPUT else throw e
         }
     }

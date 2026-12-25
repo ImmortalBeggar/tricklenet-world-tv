@@ -6,6 +6,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.view.Surface
+import com.tricklenet.tv.data.TvLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.MediaType.Companion.toMediaType
@@ -338,7 +339,7 @@ object CompanionTranscoder {
                 }, "companion-audio").apply { isDaemon = true; start() }
             }
 
-            runVideoLoop(vExtractor, decoder, encoder, encoderError, encoderDone, stop)
+            runVideoLoop(vExtractor, decoder, encoder, encoderError, encoderDone, tier.fps, stop)
             if (stop()) {
                 // client disconnected; just unwind
             }
@@ -366,12 +367,20 @@ object CompanionTranscoder {
         encoder: MediaCodec,
         encoderError: java.util.concurrent.atomic.AtomicReference<Throwable?>,
         encoderDone: java.util.concurrent.CountDownLatch,
+        targetFps: Int,
         stop: () -> Boolean,
     ) {
         val info = MediaCodec.BufferInfo()
         var inputDone = false
         var outputDone = false
         var lastPts = 0L
+        // PTS-based frame dropping: the source is typically 24-60 fps while a tier
+        // asks for 3/5/7 fps. Only render frames that fall on the tier's time grid
+        // onto the encoder surface; the rest are dropped (released without render).
+        val intervalUs = 1_000_000L / targetFps.coerceAtLeast(1)
+        var nextKeepPtsUs = Long.MIN_VALUE
+        var droppedFrames = 0
+        var keptFrames = 0
         while (!outputDone && !stop() && encoderError.get() == null) {
             if (!inputDone) {
                 val inIdx = decoder.dequeueInputBuffer(15_000)
@@ -389,7 +398,7 @@ object CompanionTranscoder {
                     }
                 }
             }
-            // Drain decoder, render each frame onto the encoder's input surface.
+            // Drain decoder, render only on-grid frames onto the encoder's input surface.
             var drained = 0
             while (drained < 4) {
                 val outIdx = decoder.dequeueOutputBuffer(info, 0)
@@ -398,12 +407,32 @@ object CompanionTranscoder {
                 if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) continue
                 if (outIdx >= 0) {
                     val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    decoder.releaseOutputBuffer(outIdx, true)
+                    var render = false
+                    if (!eos && info.size > 0) {
+                        val pts = info.presentationTimeUs
+                        if (nextKeepPtsUs == Long.MIN_VALUE) {
+                            nextKeepPtsUs = pts
+                        }
+                        if (pts + 2_000L >= nextKeepPtsUs) {
+                            render = true
+                            keptFrames++
+                            // Advance grid past this PTS; if frames were dropped for a long
+                            // pause, resync instead of emitting a burst to catch up.
+                            while (nextKeepPtsUs <= pts) nextKeepPtsUs += intervalUs
+                            if (pts - nextKeepPtsUs > intervalUs * 4) nextKeepPtsUs = pts + intervalUs
+                        } else {
+                            droppedFrames++
+                        }
+                    }
+                    decoder.releaseOutputBuffer(outIdx, render)
                     drained++
                     if (eos) { outputDone = true; break }
                 } else break
             }
             if (inputDone && encoderDone.count <= 1 && stop()) break
+        }
+        if (keptFrames + droppedFrames > 0) {
+            TvLog.add("COMPANION", "fps throttle target=$targetFps kept=$keptFrames dropped=$droppedFrames")
         }
         if (outputDone) {
             try { encoder.signalEndOfInputStream() } catch (_: Exception) {}

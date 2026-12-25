@@ -1,6 +1,6 @@
 # Tricklenet World TV — CODEBASE_BUNDLE.md
 
-Single plain-text review bundle for `com.tricklenet.tv` (v1.0.31-debug, versionCode 31).
+Single plain-text review bundle for `com.tricklenet.tv` (snapshot; current release v1.0.34, versionCode 34 — see repository source for latest per-file sources).
 
 Purpose: let an external AI reviewer read the directory tree, AndroidManifest.xml, build configuration, and the complete source of the Cruise mode player, TTS controller, web search classifier, and UI screens without cloning the repo.
 
@@ -2458,7 +2458,7 @@ private fun SettingsTab(
                 Text("2) Make sure the node can fetch YouTube (run tnet on the node).", fontSize = 12.sp)
                 Text("3) Start a simple relay endpoint that accepts ?url=... (your tnet/gshell node).", fontSize = 12.sp)
                 Text("4) Paste relay base URL below. The app will send requested media URL + low-data options.", fontSize = 12.sp)
-                OutlinedTextField(value = relayText, onValueChange = { relayText = it }, label = { Text("Relay base URL (e.g. http://100.x.x.x:8080/fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = relayText, onValueChange = { relayText = it }, label = { Text("Relay base URL (e.g. http://100.x.x.x:8080, omit /fetch)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 Button(onClick = { onRelayUrl(relayText) }) { Text("Save relay URL") }
                 Text("Tip: use Tailscale/gshell address. Leave blank to fall back to direct.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
             } }

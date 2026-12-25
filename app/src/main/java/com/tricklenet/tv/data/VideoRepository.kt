@@ -2322,17 +2322,26 @@ class VideoRepository(private val context: Context) {
     /**
      * Tiny (~1 byte) probe before playing a direct web link. Returns null if it looks like
      * playable audio/video, otherwise a short honest reason for refusing to play it.
+     * Honors both Content-Type and URL extension; avoids accepting application/octet-stream
+     * without a matching extension as "playable".
      */
     suspend fun probeDirectMedia(url: String): String? = withContext(Dispatchers.IO) {
         val ua = "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0"
+        val knownExt = listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".amr").asSequence().map { it.lowercase() }.toSet()
+        val urlLower = url.lowercase()
+        fun knownExtenisonMatch(): Boolean = knownExt.any { urlLower.endsWith(it) }
         fun classify(resp: Response): String? {
             val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
             if (!resp.isSuccessful && resp.code != 206) return "HTTP ${resp.code}"
             if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
                 return "this is a webpage ($ct), not a video file"
             }
-            return if (ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream" || isDirectMediaUrl(url)) null
-            else "unsupported content type ($ct)"
+            // Accept if Content-Type is video/audio, OR if URL has a known extension
+            // (covers application/octet-stream with .mp4/.webm etc., and some servers miss CT).
+            val ctOk = ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream"
+            val extOk = knownExtenisonMatch()
+            if ((ctOk || extOk) && !((ct == "application/octet-stream") && !extOk)) return null
+            return "unsupported content type ($ct)"
         }
         val req = Request.Builder().url(url)
             .header("Range", "bytes=0-0")
@@ -2341,9 +2350,6 @@ class VideoRepository(private val context: Context) {
         try {
             client.newCall(req).execute().use { resp ->
                 if (resp.code == 416) {
-                    // Some servers (dynamic generators, unknown content length) refuse a 1-byte
-                    // Range with 416. Retry once with a plain GET and inspect only headers;
-                    // .use closes the body immediately without downloading the media.
                     val getReq = Request.Builder().url(url).header("User-Agent", ua).build()
                     return@withContext client.newCall(getReq).execute().use { classify(it) }
                 }

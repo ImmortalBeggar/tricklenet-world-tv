@@ -62,6 +62,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -386,11 +387,37 @@ class HomeActivity : ComponentActivity() {
             val cruiseActive by cruiseActiveState
             val cruiseAdvance by cruiseAdvanceState
 
+            // Live Companion telemetry: real negotiated format + measured throughput from
+            // PeerVideoDataSource (bytes read / elapsed), instead of only advertised tier values.
+            LaunchedEffect(Unit) {
+                while (isActive) {
+                    delay(1000L)
+                    if (lastResolvedHost.startsWith("companion")) {
+                        val summary = PeerVideoDataSource.statusSummary()
+                        if (summary != null && PeerVideoDataSource.lastError.isBlank()) {
+                            status = summary
+                            nowDetail = summary
+                        }
+                    }
+                }
+            }
+
             fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
 
-            fun buildSource(url: String): MediaSource =
-                ProgressiveMediaSource.Factory(repo.mediaDataSourceFactory())
-                    .createMediaSource(MediaItem.fromUri(Uri.parse(url)))
+            fun buildSource(url: String): MediaSource {
+                // HLS manifests (.m3u8, with or without query string) need HlsMediaSource;
+                // everything else (mp4/webm/ts/audio files) stays on ProgressiveMediaSource.
+                val uri = Uri.parse(url)
+                val pathLower = (uri.path ?: "").lowercase()
+                val isHls = pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u")
+                return if (isHls) {
+                    HlsMediaSource.Factory(repo.mediaDataSourceFactory())
+                        .createMediaSource(MediaItem.fromUri(uri))
+                } else {
+                    ProgressiveMediaSource.Factory(repo.mediaDataSourceFactory())
+                        .createMediaSource(MediaItem.fromUri(uri))
+                }
+            }
 
             /**
              * Plays a resolved PlayableSource. When the resolver only has separate video-only and
@@ -515,8 +542,23 @@ class HomeActivity : ComponentActivity() {
                             loading = false
                             return@launch
                         }
-                        // Cruise honours the active mode/preset instead of forcing 144p + frame skip.
-                        val profile = activeProfile
+                        // Cruise forces 144p + EVERY_2ND frame skip for data savings,
+                        // overriding the active profile's resolution/frameSkip choices.
+                        val profile = if (cruiseActiveState.value) {
+                            ContentProfile(
+                                mode = activeProfile.mode,
+                                captions = activeProfile.captions,
+                                audioOnly = activeProfile.audioOnly,
+                                resolution = ResolutionMode.P144,
+                                renderMode = activeProfile.renderMode,
+                                frameSkip = FrameSkip.EVERY_2ND,
+                                speed = activeProfile.speed,
+                                audioCodec = activeProfile.audioCodec,
+                                preset = activeProfile.preset,
+                            )
+                        } else {
+                            activeProfile
+                        }
                         val playable = repo.resolvePlayable(info, profile)
                         val picked = playable.primaryUrl
                         if (picked == null) {

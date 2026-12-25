@@ -2,18 +2,20 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.32 signed release
-- **📦 One signed release APK (~2.9 MB, v2 scheme, `versionCode 32`)** — minified/shrunk, stale Tera Radio ProGuard keeps removed, `allowBackup="false"`, no global cleartext flag, system-only trust anchors (user-supplied plain HTTP radio/HLS URLs still work).
+## Current v1.0.34 signed release
+- **📦 One signed release APK (~3.2 MB, v2 scheme, `versionCode 34`)** — minified/shrunk, stale Tera Radio ProGuard keeps removed, `allowBackup="false"`, no global cleartext flag, system-only trust anchors (user-supplied plain HTTP radio/HLS URLs still work).
+- **🛠️ v1.0.34 format & compression fixes** — `.m3u8` links now use ExoPlayer's `HlsMediaSource` (progressive containers stay on `ProgressiveMediaSource`); the direct-link probe rejects webpages and `application/octet-stream` without a known media extension with an honest error; the Companion transcoder drops source frames on a PTS grid to match the tier fps (3/5/7 fps); Companion status shows the negotiated format (width×height @ fps, audio on/off) and real measured kbps from bytes received.
+- **🧭 v1.0.34 wizard hardening** — 9 setup-wizard bugs fixed: role-gated steps 2–4, email/nickname validation with shell-safe quoting, Wi-Fi consent actually gates `tnet setup`, relay URL validation, editable relay field no longer resets, invented `gshell <nick> !` / v14.4 / auto `--authorize-session` claims removed, honest ~47 KB vs ~40 MB ffmpeg note, clickable radio rows, `RUN_COMMAND` permission declared for opt-in Termux handoff.
 - **🔗 Share video link** — `🔗 Share` button sends the canonical `youtube.com/watch?v=...` (or the direct URL for non-YouTube media), never an expiring signed stream URL.
 - **🎧 Real `MediaSessionService`** — a single process-wide `ExoPlayer` (`PlaybackService.obtain`) is shared by the Activity and the foreground `MediaSessionService`, so lockscreen, headset, TV remote and assistant controls survive leaving the Activity, with `-15s / +15s / Stop` custom actions and a `POST_NOTIFICATIONS` rationale (no promotional notifications).
 - **🛠️ Data & search fixes** — "Estimate size" no longer reports the 1 KB probe slice as the file size; search durations and view counts render `runs` correctly; URL-mode search populates duration; blue/green button text contrast fixed to white.
-- **🧭 gshell auto-setup wizard (Settings)** — 4-step wizard wrapping real `tnet doctor`, `tnet add-node NAME --kind cloudshell --account EMAIL --priority 10`, `tnet setup NAME`, `tnet nodes`, `gshell <nick> !`, Wi-Fi consent + measured ETA (~16 s for ~47 KB), Copy fallback and opt-in Termux:API `RUN_COMMAND` handoff. No Google OAuth/Cloud SDK in the APK, no always-on server, no billing, no silent downloads. Honest caveats: Cloud Shell is HLS/plain URLs only (not YouTube), and TV playback through the framed-bytes bridge is still experimental via Termux.
+- **🧭 gshell auto-setup wizard (Settings)** — 4-step wizard wrapping real `tnet doctor`, `tnet add-node NAME --kind cloudshell --account EMAIL --priority 10`, `tnet setup NAME`, `tnet nodes`, Copy fallback and opt-in Termux:API `RUN_COMMAND` handoff. No Google OAuth/Cloud SDK in the APK, no always-on server, no billing, no silent downloads. Honest caveats: Cloud Shell is HLS/plain URLs only (not YouTube), and TV playback through the framed-bytes bridge is still experimental via Termux. Wizard omits invented `gshell <nick> !` / `gshell all !` commands and v14.4/`--authorize-session` claims (installed controller is v14.3).
 - **🔐 Companion code masked** in the foreground notification (visible only in the Companion tab).
 
 ### One-time migration from debug APKs
-The signed release uses the same signing key as Tera Radio (`CN=Tera Radio`) but debug builds are signed with the debug key, so Android will **not** upgrade over them. **Uninstall the debug APK once**, then install `TricklenetWorldTV-release-1.0.32.apk`. Library downloads, recents and settings stored in app-private storage are cleared by that uninstall; no account or server data is lost.
+The signed release uses the same signing key as Tera Radio (`CN=Tera Radio`) but debug builds are signed with the debug key, so Android will **not** upgrade over them. **Uninstall the debug APK once**, then install `TricklenetWorldTV-release-1.0.34.apk`. Library downloads, recents and settings stored in app-private storage are cleared by that uninstall; no account or server data is lost.
 
-SHA-256: `2767cc07064324fec3f19674cb8d95bca855531c223fad221bcecb7f57643075`
+SHA-256 (release 1.0.34): `87cbb0810787cfc93a29cc900b482716e84aba646911ebc3ed8acb9da0a03b7c`
 
 No background auto-updater, no telemetry/analytics/crash SDKs, no silent quality or data upgrades.
 
