@@ -46,6 +46,10 @@ const val STREAM_USER_AGENT =
 
 const val INNER_TUBE_CLIENT_VERSION = "20.10.38"
 
+/** Desktop-browser UA for the tiny WEB metadata call (upload date / publish date). */
+private const val WEB_USER_AGENT =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
 
 /**
  * Media3 DataSource backed by the same OkHttpClient that resolves the stream.
@@ -74,7 +78,9 @@ private fun alternateEdgeUrls(url: String): List<String> {
 class TricklenetOkHttpDataSource(
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
-    private val refreshUrl: ((String) -> String?)? = null
+    private val refreshUrl: ((String) -> String?)? = null,
+    /** false = Normal preset: uncapped/open-ended direct fetch (large continuous ranges) instead of 256 KB windows. */
+    private val useWindowCap: Boolean = true,
 ) : DataSource {
     private var call: Call? = null
     private var response: Response? = null
@@ -101,17 +107,24 @@ class TricklenetOkHttpDataSource(
         while (attempts < 12) {
             attempts++
             val clen = Regex("(?<=[?&])clen=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            val maxChunk = STREAM_CHUNK_BYTES
+            val maxChunk = if (useWindowCap) STREAM_CHUNK_BYTES else C.LENGTH_UNSET.toLong()
             val end = run {
-                val requestedEnd = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                    dataSpec.position + dataSpec.length - 1
-                } else {
-                    dataSpec.position + maxChunk - 1L
+                val requestedEnd = when {
+                    dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.position + dataSpec.length - 1
+                    maxChunk != C.LENGTH_UNSET.toLong() -> dataSpec.position + maxChunk - 1L
+                    else -> -1L // open-ended
                 }
-                val cappedEnd = minOf(requestedEnd, dataSpec.position + maxChunk - 1L)
-                if (clen != null && clen > 0) minOf(cappedEnd, clen - 1) else cappedEnd
+                val cappedEnd = if (requestedEnd >= 0 && maxChunk != C.LENGTH_UNSET.toLong()) {
+                    minOf(requestedEnd, dataSpec.position + maxChunk - 1L)
+                } else requestedEnd
+                when {
+                    cappedEnd >= 0 && clen != null && clen > 0 -> minOf(cappedEnd, clen - 1)
+                    cappedEnd >= 0 -> cappedEnd
+                    clen != null && clen > 0 -> clen - 1
+                    else -> -1L
+                }
             }
-            val rangeHdr = "bytes=${dataSpec.position}-$end"
+            val rangeHdr = if (end >= 0) "bytes=${dataSpec.position}-$end" else "bytes=${dataSpec.position}-"
             TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${runCatching { Uri.parse(currentUrl).host }.getOrNull() ?: "?"} range=$rangeHdr")
 
             val rb = Request.Builder().url(currentUrl)
@@ -157,7 +170,8 @@ class TricklenetOkHttpDataSource(
                     val resultLen = when {
                         bodyLen >= 0 && code == 206 -> bodyLen
                         bodyLen >= 0 && code == 200 -> (bodyLen - dataSpec.position).coerceAtLeast(0)
-                        else -> (end - dataSpec.position + 1).coerceAtLeast(0)
+                        end >= 0 -> (end - dataSpec.position + 1).coerceAtLeast(0)
+                        else -> C.LENGTH_UNSET.toLong()
                     }
                     remaining = resultLen
                     TvLog.add("PLAYER", "opened http=$code host=$finalHost range=$cr bodyLen=$bodyLen remaining=$resultLen")
@@ -253,9 +267,10 @@ class TricklenetOkHttpDataSource(
 class TricklenetOkHttpDataSourceFactory(
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
-    private val refreshUrl: ((String) -> String?)? = null
+    private val refreshUrl: ((String) -> String?)? = null,
+    private val useWindowCap: Boolean = true,
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    override fun createDataSource(): DataSource = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl, useWindowCap)
 }
 
 /**
@@ -271,8 +286,9 @@ class TricklenetPlaybackDataSourceFactory(
     private val refreshUrl: ((String) -> String?)? = null,
     private val cache: MediaChunkCache? = null,
     private val keyHint: () -> String? = { null },
+    private val useWindowCap: Boolean = true,
 ) : DataSource.Factory {
-    override fun createDataSource(): DataSource = SwitchingDataSource(context, client, extraHeaders, refreshUrl, cache, keyHint)
+    override fun createDataSource(): DataSource = SwitchingDataSource(context, client, extraHeaders, refreshUrl, cache, keyHint, useWindowCap)
 }
 
 private class SwitchingDataSource(
@@ -282,9 +298,10 @@ private class SwitchingDataSource(
     refreshUrl: ((String) -> String?)? = null,
     cache: MediaChunkCache? = null,
     keyHint: () -> String? = { null },
+    useWindowCap: Boolean = true,
 ) : DataSource {
     private var active: DataSource? = null
-    private val rawHttp = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl)
+    private val rawHttp = TricklenetOkHttpDataSource(client, extraHeaders, refreshUrl, useWindowCap)
     private val http: DataSource = if (cache != null) CachedStreamDataSource(rawHttp, cache, keyHint) else rawHttp
     private val local = DefaultDataSource(context, false)
     private val peer = PeerVideoDataSource()
@@ -407,7 +424,8 @@ val normalProfile = ContentProfile(
     mode = PlaybackMode.DIRECT,
     captions = Captions.OFF,
     audioOnly = false,
-    resolution = ResolutionMode.P360,
+    // Normal preset is locked to the lowest video + lowest audio by default (less buffering, direct fetch).
+    resolution = ResolutionMode.P144,
     renderMode = RenderMode.NORMAL,
     frameSkip = FrameSkip.NONE,
     speed = 1.0f,
@@ -590,7 +608,7 @@ class VideoRepository(private val context: Context) {
     /** Persistent byte-range cache shared by playback and downloads (saves mobile data). */
     val chunkCache = MediaChunkCache(context)
 
-    fun mediaDataSourceFactory(): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
+    fun mediaDataSourceFactory(useWindowCap: Boolean = true): DataSource.Factory = TricklenetPlaybackDataSourceFactory(
         context,
         mediaClient,
         mapOf(
@@ -598,8 +616,10 @@ class VideoRepository(private val context: Context) {
             "Referer" to "https://www.youtube.com/"
         ),
         refreshUrl = { oldUrl -> refreshSignedUrl(oldUrl) },
-        cache = chunkCache,
-        keyHint = { currentVideoId }
+        // Normal preset uses uncapped direct fetch; the 256 KB chunk cache is only for capped presets/downloads.
+        cache = if (useWindowCap) chunkCache else null,
+        keyHint = { currentVideoId },
+        useWindowCap = useWindowCap,
     )
 
     // --- 403 recovery: remember what is currently playing so a stale/expired signed URL can be re-resolved ---
@@ -751,8 +771,8 @@ class VideoRepository(private val context: Context) {
     /** Visitor data required by browser-like clients (VISIONOS / TV_SAMSUNG). */
     private fun ensureVisitorData() {
         cachedVisitorData = try {
-            client.newCall(Request.Builder().url("https://www.youtube.com/")
-                .header("User-Agent", "Mozilla/5.0").get().build()).execute().use { r ->
+            probeClient.newCall(Request.Builder().url("https://www.youtube.com/")
+                .header("User-Agent", WEB_USER_AGENT).get().build()).execute().use { r ->
                 val body = r.body?.string() ?: return@use null
                 Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(body)?.groupValues?.getOrNull(1)
             }
@@ -767,9 +787,14 @@ class VideoRepository(private val context: Context) {
 
     @Volatile private var cachedCandidates: Pair<String, List<CandidateUrls>>? = null
 
+    // Bounded third-party mirror lookup for 403 recovery (does not affect normal resolution).
+    @Volatile private var mirrorClientCache: OkHttpClient? = null
+    private fun mirrorClient(): OkHttpClient = mirrorClientCache ?: client.newBuilder()
+        .callTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build().also { mirrorClientCache = it }
+
     /** Bounded third-party mirror lookup for 403 recovery (does not affect normal resolution). */
     private fun fetchMirrorStreams(videoId: String): StreamInfo? {
-        val fast = client.newBuilder().callTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+        val fast = mirrorClient()
         for (base in pipedInstances.take(3)) {
             try {
                 val req = Request.Builder().url("$base/streams/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
@@ -1091,7 +1116,7 @@ class VideoRepository(private val context: Context) {
         .followRedirects(false)
         .followSslRedirects(false)
         .callTimeout(0, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     // Short-lived client for verifying candidate URLs before playback (fail fast on 2G).
@@ -1377,7 +1402,7 @@ class VideoRepository(private val context: Context) {
             try {
                 val url = "$base/search?q=${URLEncoder.encode(searchQuery, "UTF-8")}&filter=videos"
                 val req = Request.Builder().url(url).header("User-Agent", "TricklenetWorldTV/1.0").build()
-                mediaClient.newBuilder().followRedirects(false).build().newCall(req).execute().use { resp ->
+                mediaClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val body = resp.body?.string() ?: return@use
                     val root = JSONObject(body)
@@ -1678,6 +1703,8 @@ class VideoRepository(private val context: Context) {
             val req = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/player?key=$innerTubeKey")
                 .header("Content-Type", "application/json; charset=utf-8")
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("Origin", "https://www.youtube.com")
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -1844,11 +1871,13 @@ class VideoRepository(private val context: Context) {
      *      1. a progressive (muxed video+audio) format that fits the requested max height;
      *      2. otherwise adaptive video-only + audio-only merged (so both tracks always play);
      *      3. if no audio exists, the video alone.
-     * Normal mode (360p) prefers progressive 360p (itag 18) which is the most reliable muxed format.
+     * Normal preset is locked to the lowest adaptive video + lowest audio (merged), with a
+     * progressive muxed fallback; it also uses an uncapped direct DataSource fetch.
      */
     fun resolvePlayable(info: StreamInfo, pref: ContentProfile): PlayableSource {
         val wantsAudioOnly = pref.audioOnly || pref.resolution == ResolutionMode.AUDIO_ONLY
         val audio = info.adaptiveAudio.minByOrNull { it.bitrate }?.url ?: info.audioUrl
+        val prog = info.videoUrl
         val maxH = pref.resolution.maxHeight.takeIf { it > 0 } ?: 360
 
         if (wantsAudioOnly) {
@@ -1856,15 +1885,36 @@ class VideoRepository(private val context: Context) {
             return PlayableSource(videoUrl = null, audioUrl = audio, audioOnly = true, label = "Audio")
         }
 
-        // 1) Progressive/muxed video+audio that fits the requested height.
-        val prog = info.videoUrl
-        val progFits = prog != null && info.videoMuxed &&
-            (info.progressiveHeight <= 0 || info.progressiveHeight <= maxH || pref.preset == "Normal")
-        if (progFits && pref.preset == "Normal") {
-            // Normal mode: single muxed progressive stream (most reliable, audio+video together).
-            return PlayableSource(videoUrl = prog, audioUrl = null, audioOnly = false, merged = false,
-                label = "Video ${if (info.progressiveHeight > 0) "${info.progressiveHeight}p" else ""}".trim())
+        // 0) Normal preset: ad-free direct playback locked to the lowest video + lowest audio
+        // by default (smallest adaptive video + smallest adaptive audio, merged). This avoids
+        // large progressive files and starts fastest on good networks; progressive is fallback.
+        if (pref.preset == "Normal") {
+            val lowestVideo = info.adaptiveVideo
+                .filter { it.height in 1..ResolutionMode.P144.maxHeight }
+                .minByOrNull { it.bitrate }
+                ?: info.adaptiveVideo.filter { it.height > 0 }.minByOrNull { it.bitrate }
+            val lowestAudio = info.adaptiveAudio.minByOrNull { it.bitrate }?.url ?: info.audioUrl
+            if (lowestVideo != null && lowestAudio != null) {
+                return PlayableSource(videoUrl = lowestVideo.url, audioUrl = lowestAudio, audioOnly = false, merged = true,
+                    label = "Video ${lowestVideo.height}p + audio")
+            }
+            if (prog != null && info.videoMuxed) {
+                return PlayableSource(videoUrl = prog, audioUrl = null, audioOnly = false, merged = false,
+                    label = "Video ${if (info.progressiveHeight > 0) "${info.progressiveHeight}p" else ""}".trim())
+            }
+            if (lowestVideo != null) {
+                return PlayableSource(videoUrl = lowestVideo.url, audioUrl = null, audioOnly = false, merged = false,
+                    label = "Video ${lowestVideo.height}p")
+            }
+            if (lowestAudio != null) {
+                return PlayableSource(videoUrl = null, audioUrl = lowestAudio, audioOnly = true, label = "Audio")
+            }
+            return PlayableSource(videoUrl = null, audioUrl = null, audioOnly = true)
         }
+
+        // 1) Progressive/muxed video+audio that fits the requested height.
+        val progFits = prog != null && info.videoMuxed &&
+            (info.progressiveHeight <= 0 || info.progressiveHeight <= maxH)
 
         // 2) Adaptive video-only + audio-only merged: pick the smallest video that fits maxHeight.
         val chosenVideo = info.adaptiveVideo
@@ -1914,13 +1964,13 @@ class VideoRepository(private val context: Context) {
             TvLog.add("PROBE", "probing host=${runCatching { java.net.URI(url).host }.getOrNull()}")
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
+                .header("User-Agent", STREAM_USER_AGENT)
                 .header("Referer", "https://www.youtube.com/")
                 .header("Accept-Encoding", "identity")
                 .header("Range", "bytes=0-1023")
                 .get()
                 .build()
-            mediaClient.newBuilder().followRedirects(false).build().newCall(req).execute().use { resp ->
+            probeClient.newCall(req).execute().use { resp ->
                 val body = if (!resp.isSuccessful) runCatching { resp.body?.string()?.take(120) }.getOrNull().orEmpty() else ""
                 val loc = resp.header("Location", "") ?: ""
                 val locHost = runCatching { Uri.parse(loc).host ?: "" }.getOrNull().orEmpty()
@@ -2348,10 +2398,10 @@ class VideoRepository(private val context: Context) {
             .header("User-Agent", ua)
             .build()
         try {
-            client.newCall(req).execute().use { resp ->
+            probeClient.newCall(req).execute().use { resp ->
                 if (resp.code == 416) {
                     val getReq = Request.Builder().url(url).header("User-Agent", ua).build()
-                    return@withContext client.newCall(getReq).execute().use { classify(it) }
+                    return@withContext probeClient.newCall(getReq).execute().use { classify(it) }
                 }
                 classify(resp)
             }

@@ -77,6 +77,7 @@ import com.tricklenet.tv.companion.*
 import com.tricklenet.tv.player.PlaybackService
 import com.tricklenet.tv.service.CompanionService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -115,6 +116,9 @@ class HomeActivity : ComponentActivity() {
     private val videoHeightState = mutableIntStateOf(0)
     private var playbackFailed = false
     private var autoRetryCount = 0
+    private var playJob: Job? = null
+    private var playGeneration = 0
+    private var playerListener: Player.Listener? = null
     private var nowTitle: String = "Tricklenet World TV"
     private var nowDetail: String = ""
     private var tts: TextToSpeech? = null
@@ -174,6 +178,7 @@ class HomeActivity : ComponentActivity() {
         lifecycleScope.launch { dl.load() }
         dlManagerRef = dl
         val exo = PlaybackService.obtain(this)
+        PlaybackService.attachActivity()
         // Clear any legacy notification from pre-MediaSession builds; Media3 owns playback now.
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
         player = exo
@@ -204,7 +209,7 @@ class HomeActivity : ComponentActivity() {
             addAction(TTS_ACTION_PAUSE_RESUME); addAction(TTS_ACTION_STOP); addAction(TTS_ACTION_BACK); addAction(TTS_ACTION_FORWARD)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(notifActionReceiver, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(notifActionReceiver, filter)
-        exo.addListener(object : Player.Listener {
+        val playerListener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 playbackFailed = true
                 val cause = error.cause?.message?.take(100).orEmpty()
@@ -307,7 +312,9 @@ class HomeActivity : ComponentActivity() {
                     requestedOrientation = preferredFullscreenOrientation()
                 }
             }
-        })
+        }
+        this.playerListener = playerListener
+        exo.addListener(playerListener)
 
         setContent {
             val scope = rememberCoroutineScope()
@@ -410,11 +417,14 @@ class HomeActivity : ComponentActivity() {
                 val uri = Uri.parse(url)
                 val pathLower = (uri.path ?: "").lowercase()
                 val isHls = pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u")
+                // ⚡ Normal mode = direct, browser-like continuous fetch with full ExoPlayer buffering;
+                // every other preset keeps the 256 KB bounded window for low-data links.
+                val windowCap = preset != "Normal"
                 return if (isHls) {
-                    HlsMediaSource.Factory(repo.mediaDataSourceFactory())
+                    HlsMediaSource.Factory(repo.mediaDataSourceFactory(useWindowCap = windowCap))
                         .createMediaSource(MediaItem.fromUri(uri))
                 } else {
-                    ProgressiveMediaSource.Factory(repo.mediaDataSourceFactory())
+                    ProgressiveMediaSource.Factory(repo.mediaDataSourceFactory(useWindowCap = windowCap))
                         .createMediaSource(MediaItem.fromUri(uri))
                 }
             }
@@ -442,23 +452,32 @@ class HomeActivity : ComponentActivity() {
             }
 
             fun playItem(item: VideoItem) {
-                scope.launch {
-                    loading = true
-                    playerStatus.value = ""
-                    playbackFailed = false
-                    this@HomeActivity.autoRetryCount = 0
-                    status = "Resolving streams..."
-                    nowPlaying = item
-                    showPlayer = true
-                    if (!cruiseActiveState.value) tab = Tab.HOME
+                // Swipe-to-next must feel instant: cancel any in-flight resolve and immediately
+                // stop the outgoing stream so the old video never keeps playing over the new one.
+                playGeneration++
+                val gen = playGeneration
+                playJob?.cancel()
+                runCatching { exo.stop(); exo.clearMediaItems() }
+                cruiseProgress.floatValue = 0f
+                loading = true
+                playerStatus.value = ""
+                playbackFailed = false
+                this@HomeActivity.autoRetryCount = 0
+                status = "Resolving streams..."
+                nowPlaying = item
+                showPlayer = true
+                if (!cruiseActiveState.value) tab = Tab.HOME
+                playJob = scope.launch {
                     try {
                         val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
                         val activeProfile = repo.currentProfile()
+                        if (gen != playGeneration) return@launch
                         // Text / TTS mode: fetch YouTube auto-generated (kind=asr) captions just-in-time,
                         // before any Innertube metadata or media bytes, and read them with offline phone TTS.
                         if (activeProfile.preset == "Text / TTS" && mode == PlaybackMode.DIRECT && id.isNotBlank()) {
                             status = "Text / TTS: fetching auto-generated captions (few KB, no video)..."
                             val text = runCatching { repo.fetchTranscript(id, asrFirst = true) }.getOrDefault("")
+                            if (gen != playGeneration) return@launch
                             if (text.isNotBlank() && !text.startsWith("(")) {
                                 transcriptText = text
                                 streamTitle = item.title
@@ -488,6 +507,7 @@ class HomeActivity : ComponentActivity() {
                         // Companion mode: never resolve/fetch normal-quality streams on this phone.
                         // The friend's server fetches the lowest source and sends a tiny MPEG-TS stream.
                         if (mode == PlaybackMode.COMPANION) {
+                            if (gen != playGeneration) return@launch
                             val cHost = CompanionWire.inviteHost(companionUrl)
                             val cPort = CompanionWire.invitePort(companionUrl)
                             val cSecret = CompanionWire.inviteSecret(companionUrl)
@@ -523,6 +543,7 @@ class HomeActivity : ComponentActivity() {
                         if (directUrl != null) {
                             // Be honest about plain web links: verify content type before trying to play.
                             val problem = withContext(Dispatchers.IO) { repo.probeDirectMedia(directUrl) }
+                            if (gen != playGeneration) return@launch
                             if (problem != null) {
                                 status = "Cannot play this link: $problem. Use 'Open in browser' for webpages."
                                 toast("Not a playable video file - open in browser")
@@ -537,6 +558,7 @@ class HomeActivity : ComponentActivity() {
                             repo.fetchStreams(id)
                         }
                         if (info == null) {
+                            if (gen != playGeneration) return@launch
                             status = "Could not resolve stream. Details: ${repo.resolveDiagnostics()}"
                             toast("Could not resolve stream - see details above")
                             loading = false
@@ -575,6 +597,7 @@ class HomeActivity : ComponentActivity() {
                         val finalPlayable = withContext(Dispatchers.IO) {
                             repo.verifyPlayableForStart(id, relayed, profile) ?: relayed
                         }
+                        if (gen != playGeneration) return@launch
                         val finalUrl = finalPlayable.primaryUrl ?: picked
                         lastResolvedUrl = finalUrl
                         lastResolvedHost = runCatching { Uri.parse(finalUrl).host ?: "" }.getOrDefault("")
@@ -610,6 +633,7 @@ class HomeActivity : ComponentActivity() {
                         status = "Playing: $streamTitle (${if (finalPlayable.audioOnly) "audio" else finalPlayable.label.ifBlank { "video" }})"
                         updatePlaybackNotification(true)
                     } catch (e: Exception) {
+                        if (gen != playGeneration) return@launch
                         val msg = e.message ?: "unknown error"
                         TvLog.add("PLAY", "exception ${e.javaClass.simpleName}: ${msg.take(160)}")
                         // One automatic retry for transient/stale-URL 403s (YouTube direct mode only).
@@ -621,6 +645,7 @@ class HomeActivity : ComponentActivity() {
                                 val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
                                 val profile2 = repo.currentProfile()
                                 val info2 = repo.fetchStreams(vid)
+                                if (gen != playGeneration) return@launch
                                 val playable2 = info2?.let { repo.resolvePlayable(it, profile2) }
                                 if (playable2?.primaryUrl != null) {
                                     val finalPlayable2 = playable2.copy(
@@ -908,10 +933,10 @@ class HomeActivity : ComponentActivity() {
                             if (cruiseLoopState.value) cruiseAutoAdvanceState.value = false
                         },
                         onPlayIndex = { idx ->
-                            val it = cruiseItems.getOrNull(idx)
-                            if (it != null && (nowPlaying?.id != it.id || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED)) {
+                            val nextItem = cruiseItems.getOrNull(idx)
+                            if (nextItem != null) {
                                 cruiseProgress.floatValue = 0f
-                                playItem(it)
+                                playItem(nextItem)
                             }
                         },
                         onTogglePlayPause = {
@@ -1929,25 +1954,27 @@ private fun LibraryTab(
             Text("Re-watch without re-downloading. Downloads are saved videos/streams on this phone; open one to play it offline.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         }
         item {
-            val activeDlCount = dlJobs.count { it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED }
+            val activeDlCount = dlJobs.count { it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                FilterChip(selected = section == "downloads", onClick = { onSection("downloads") }, label = { Text("⬇️ Downloads (${items.size})") })
-                FilterChip(selected = section == "active", onClick = { onSection("active") }, label = { Text("⬇️ Active ($activeDlCount)") })
+                FilterChip(selected = section == "downloads", onClick = { onSection("downloads") }, label = { Text("⬇️ Saved (${items.size})") })
+                FilterChip(selected = section == "active", onClick = { onSection("active") }, label = { Text("⏳ Active ($activeDlCount)") })
                 FilterChip(selected = section == "watched", onClick = { onSection("watched") }, label = { Text("👀 Watching (${watched.size})") })
             }
         }
         if (section == "active") {
+            val activeJobs = dlJobs.filter { it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED }
             item {
+                val activeDlCount = activeJobs.size
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Downloads queue • ♻️ cache ${formatBytes(cacheSize)}", fontSize = 12.sp, color = Color(0xFF9BE7A8), modifier = Modifier.weight(1f))
+                    Text("Active downloads ($activeDlCount) • ♻️ cache ${formatBytes(cacheSize)}", fontSize = 12.sp, color = Color(0xFF9BE7A8), modifier = Modifier.weight(1f))
                     TextButton(onClick = onOpenDownloads) { Text("📥 Full manager") }
                     TextButton(onClick = onClearCache) { Text("🧹 Cache") }
                 }
             }
-            if (dlJobs.isEmpty()) {
+            if (activeJobs.isEmpty()) {
                 item { Text("No active downloads. Play a video, then tap “⬇️ Download this video to Library” on the Home tab.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
-                items(dlJobs, key = { it.key }) { j ->
+                items(activeJobs, key = { it.key }) { j ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(j.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2258,7 +2285,7 @@ private fun SettingsTab(
                     FilterChip(selected = preset == p, onClick = { onApplyPreset(p) }, label = { Text(p) })
                 }
             }
-            Text("Text/TTS = auto-captions (kind=asr) + phone TTS, 0 media bytes. 2G = 144p default. Normal = 360p on fast networks. Tricklenet 💦 = max data saving. Any setting below is editable per need.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("Text/TTS = auto-captions (kind=asr) + phone TTS, 0 media bytes. 2G = 144p default. Normal = direct browser-like fetch, lowest 144p video + lowest audio by default for fastest start. Tricklenet 💦 = max data saving. Any setting below is editable per need.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         } }
 
         item { SectionCard("Playback mode (3 ways)") {
@@ -2563,7 +2590,14 @@ private fun AboutTab() {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
         } }
-        item { SectionCard("Fixed in this version (1.0.31)") {
+        item { SectionCard("Fixed in 1.0.35") {
+            Text("• 🎢 Cruise mode: readable light text on the dark background; swiping the video or info block switches the video immediately (old stream is stopped right away, no lag).")
+            Text("• ⚡ Normal preset: direct browser-like uncapped fetch with full ExoPlayer buffering, ad-free, locked to the lowest 144p video + lowest audio by default to cut buffering.")
+            Text("• 📥 Download queue: finished/cancelled jobs now leave the active queue; completed files stay in Library → Saved.")
+            Text("• 🧭 Setup wizard: step 4 no longer loops back to step 1; clean Finish summary screen with Run again / Close, and consent-gated provisioning commands.")
+            Text("• 🛡️ Companion hardening: safer streaming handshake, bounded client threads, constant-time invite check, bounded source reads, complete TS CRC, and cleaner codec/socket cleanup.")
+        } }
+        item { SectionCard("Fixed in 1.0.31") {
             Text("• 🛠️ Critical fixes: TTS settings now apply immediately; Cruise fully stops playback on exit and only mounts the current page; dead fullscreen branch removed; 416 Range probe retries with plain GET; Companion saves the complete invite URI (host/port/secret/tier); TTS requests and releases audio focus and pauses on focus loss.")
             Text("• 📚 Simpler navigation: 5-tab bottom bar — Downloads lives inside Library → ⬇️ Active with a live badge; tap the data-saver pill in the top bar to jump to Modes.")
             Text("• 🎢 Cruise: tap video to play/pause, thin progress bar, dismissible '⏭ Next video in 2s… (Cancel)' auto-advance banner.")
@@ -3008,11 +3042,16 @@ private fun AboutTab() {
 
     override fun onDestroy() {
         notifTickHandler.removeCallbacks(notifTick)
+        playerListener?.let { l -> runCatching { player?.removeListener(l) } }
+        playerListener = null
+        playJob?.cancel()
         try { unregisterReceiver(notifActionReceiver) } catch (_: Exception) {}
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         abandonTtsAudioFocus()
         try { NotificationManagerCompat.from(this).cancel(TV_NOTIF_ID) } catch (_: Exception) {}
         // Player lives in PlaybackService: do NOT release it here, so lockscreen controls survive.
+        // If the service already died, this drops the last reference to the shared player.
+        PlaybackService.detachActivity()
         super.onDestroy()
     }
 }

@@ -46,6 +46,8 @@ class CompanionService : Service() {
         const val EXTRA_SECRET = "secret"
         const val NOTIF_CHANNEL = "companion_server"
         const val NOTIF_ID = 2301
+        /** Reject excess connections instead of spawning unbounded client threads. */
+        private const val MAX_CLIENTS = 6
         val runningState = AtomicBoolean(false)
         val clientCount = AtomicInteger(0)
         val lastEvent = AtomicReference("Companion server stopped")
@@ -172,13 +174,19 @@ class CompanionService : Service() {
 
     private fun startServer(secret: String) {
         try {
-            lock = (getSystemService(WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "TricklenetCompanion")
-                ?.also { runCatching { it.acquire() } }
+            val wifi = getSystemService(WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL
+            }
+            lock = wifi?.createWifiLock(mode, "TricklenetCompanion")?.also { runCatching { it.acquire() } }
         } catch (_: Exception) {}
 
         val ss = try {
-            ServerSocket(CompanionWire.PORT).apply { reuseAddress = true }
+            // Explicit IPv4 wildcard: reachable over LAN / hotspot / Tailscale, bounded backlog.
+            ServerSocket(CompanionWire.PORT, 8, InetAddress.getByName("0.0.0.0")).apply { reuseAddress = true }
         } catch (e: Exception) {
             running.set(false)
             runningState.set(false)
@@ -212,7 +220,19 @@ class CompanionService : Service() {
 
     private fun handleClient(socket: Socket, secret: String) {
         val active = clients.incrementAndGet()
+        if (active > MAX_CLIENTS) {
+            val left = clients.decrementAndGet()
+            clientCount.set(left)
+            runCatching {
+                socket.soTimeout = 2000
+                socket.getOutputStream().write("ERR|server busy (max $MAX_CLIENTS clients)\n".toByteArray())
+                socket.getOutputStream().flush()
+            }
+            runCatching { socket.close() }
+            return
+        }
         clientCount.set(active)
+        var streaming = false
         try {
             socket.soTimeout = 20000
             socket.tcpNoDelay = true
@@ -229,7 +249,11 @@ class CompanionService : Service() {
             val gotSecret = parts[1].trim()
             val tier = CompanionTiers.byId(parts[2])
             val videoId = parts[3].trim()
-            if (gotSecret != secret) {
+            // Constant-time comparison so response timing does not leak the secret prefix.
+            val secretOk = java.security.MessageDigest.isEqual(
+                gotSecret.toByteArray(Charsets.UTF_8), secret.toByteArray(Charsets.UTF_8)
+            )
+            if (!secretOk) {
                 TvLog.add("COMPANION", "rejected: wrong secret from $from")
                 out.write("ERR|wrong companion secret\n".toByteArray()); out.flush(); socket.close(); return
             }
@@ -240,13 +264,15 @@ class CompanionService : Service() {
             updateNotification(lastEvent.get())
             TvLog.add("COMPANION", "stream $videoId tier=${tier.id} to $from")
             val stop = { !running.get() || socket.isClosed || socket.isOutputShutdown }
-            CompanionTranscoder.stream(out, tier, videoId, stop)
+            CompanionTranscoder.stream(out, tier, videoId, stop) { streaming = true }
             TvLog.add("COMPANION", "stream $videoId finished")
         } catch (e: Exception) {
             TvLog.add("COMPANION", "client error ${e.javaClass.simpleName}: ${e.message?.take(120)}")
-            try {
-                socket.getOutputStream().write("ERR|${CompanionWire.sanitize(e.message ?: "stream failed")}\n".toByteArray())
-                socket.getOutputStream().flush()
+            // Only frame an ERR line before the OK handshake; afterwards bytes are raw MPEG-TS.
+            if (!streaming) try {
+                val os = socket.getOutputStream()
+                os.write("ERR|${CompanionWire.sanitize(e.message ?: "stream failed")}\n".toByteArray())
+                os.flush()
             } catch (_: Exception) {}
         } finally {
             try { socket.close() } catch (_: Exception) {}

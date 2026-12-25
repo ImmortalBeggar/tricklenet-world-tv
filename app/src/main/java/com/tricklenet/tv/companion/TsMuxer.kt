@@ -215,7 +215,7 @@ class TsMuxer(private val out: OutputStream) {
         pat[p++] = 0x00; pat[p++] = 0x01 // program 1
         pat[p++] = ((0xE000 or 0x1000) ushr 8).toByte(); pat[p++] = 0x00
         putCrc(pat, p, 1, p - 1)
-        emitUnit(0x0000, pusi = true, data = pat.copyOf(p), rai = false, pcr90 = null)
+        emitUnit(0x0000, pusi = true, data = pat.copyOf(p + 4), rai = false, pcr90 = null)
 
         // PMT
         val streams = ArrayList<ByteArray>()
@@ -236,7 +236,7 @@ class TsMuxer(private val out: OutputStream) {
         pmt[p++] = 0xF0.toByte(); pmt[p++] = 0x00 // program info length 0
         for (s in streams) { System.arraycopy(s, 0, pmt, p, 5); p += 5 }
         putCrc(pmt, p, 1, p - 1)
-        emitUnit(0x1000, pusi = true, data = pmt.copyOf(p), rai = false, pcr90 = null)
+        emitUnit(0x1000, pusi = true, data = pmt.copyOf(p + 4), rai = false, pcr90 = null)
     }
 
     private fun putCrc(buf: ByteArray, at: Int, from: Int, len: Int) {

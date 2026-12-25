@@ -3,24 +3,22 @@
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
 ## Current v1.0.35 signed release
-- **🧭 v1.0.35 wizard command fix** — the setup wizard no longer tells you to run `python3 ~/bin/gshell ...` (gshell is a Bash script; running it with Python gives `SyntaxError: unterminated string literal`) or the non-existent `gshell doctor`. It now shows `bash ~/bin/gshell list` and `tnet doctor`. Cloud Shell provisioning guidance also notes `$HOME` free space and the clearer out-of-space report from `tnet 4.0.1`.
-- **📦 Signed release APK (~3.2 MB, v2 scheme, `versionCode 35`)** — minified/shrunk, stale Tera Radio ProGuard keeps removed, `allowBackup="false"`, no global cleartext flag, system-only trust anchors (user-supplied plain HTTP radio/HLS URLs still work).
-- **🛠️ v1.0.34 format & compression fixes** — `.m3u8` links now use ExoPlayer's `HlsMediaSource` (progressive containers stay on `ProgressiveMediaSource`); the direct-link probe rejects webpages and `application/octet-stream` without a known media extension with an honest error; the Companion transcoder drops source frames on a PTS grid to match the tier fps (3/5/7 fps); Companion status shows the negotiated format (width×height @ fps, audio on/off) and real measured kbps from bytes received.
-- **🧭 v1.0.34 wizard hardening** — 9 setup-wizard bugs fixed: role-gated steps 2–4, email/nickname validation with shell-safe quoting, Wi-Fi consent actually gates `tnet setup`, relay URL validation, editable relay field no longer resets, invented `gshell <nick> !` / v14.4 / auto `--authorize-session` claims removed, honest ~55 KB vs ~40 MB ffmpeg note, clickable radio rows, `RUN_COMMAND` permission declared for opt-in Termux handoff.
-- **🔗 Share video link** — `🔗 Share` button sends the canonical `youtube.com/watch?v=...` (or the direct URL for non-YouTube media), never an expiring signed stream URL.
-- **🎧 Real `MediaSessionService`** — a single process-wide `ExoPlayer` (`PlaybackService.obtain`) is shared by the Activity and the foreground `MediaSessionService`, so lockscreen, headset, TV remote and assistant controls survive leaving the Activity, with `-15s / +15s / Stop` custom actions and a `POST_NOTIFICATIONS` rationale (no promotional notifications).
-- **🛠️ Data & search fixes** — "Estimate size" no longer reports the 1 KB probe slice as the file size; search durations and view counts render `runs` correctly; URL-mode search populates duration; blue/green button text contrast fixed to white.
-- **🧭 gshell auto-setup wizard (Settings)** — 4-step wizard wrapping real `tnet doctor`, `tnet add-node NAME --kind cloudshell --account EMAIL --priority 10`, `tnet setup NAME`, `tnet nodes`, Copy fallback and opt-in Termux:API `RUN_COMMAND` handoff. No Google OAuth/Cloud SDK in the APK, no always-on server, no billing, no silent downloads. Honest caveats: Cloud Shell is HLS/plain URLs only (not YouTube), and TV playback through the framed-bytes bridge is still experimental via Termux. Wizard omits invented `gshell <nick> !` / `gshell all !` commands and v14.4/`--authorize-session` claims (installed controller is v14.3).
-- **🔐 Companion code masked** in the foreground notification (visible only in the Companion tab).
+- **🎢 Cruise mode readability + instant swipe** — light title/meta/status text on the dark reel background (no more dark-on-dark). The player is a single persistent `PlayerView` reused for every item; swapping the settled page cancels the in-flight resolve, immediately stops and clears the old stream, and starts the new item — no lag or leftover audio from the previous video. The auto-advance countdown captures its target page up front and can be cancelled.
+- **⚡ Normal preset: direct browser-like fetch + lowest tracks** — Normal playback now fetches the signed media URL directly with an uncapped/open-ended OkHttp range request (no embedded WebView, no ads, no 256 KB windowing) and ExoPlayer's full buffering. Resolution is locked to the lowest adaptive video (144p) merged with the lowest adaptive audio, falling back to the lowest progressive muxed stream — cutting startup buffering on good networks. Other presets keep the 256 KB chunk cache; downloads still use the chunk cache.
+- **📥 Active download queue clears on success** — completed/cancelled jobs leave the active queue immediately (saved files stay in Library → Saved); the tab is now "Active download queue". Queue persistence is mutex-protected and throttled, interrupted jobs load as Paused, and mid-download 403/410 refreshes the signed URL once, keeping `.part` data when the format is unchanged.
+- **🧭 Setup wizard finishes cleanly** — step 4 now opens a real Finish summary (role, node, account, Wi-Fi consent, relay URL) with "Run again" / "Close" instead of looping back to step 1. `tnet setup` is revealed only after Wi-Fi consent in both step 3 and step 4. Relay URL validation and email/nickname checks remain.
+- **🛡️ Companion & data-source hardening** — constant-time invite-secret comparison, capped concurrent clients (`ERR|server busy`), `ERR|` status lines only before the `OK|` handshake, bounded HTTP range reads, complete PAT/PMT CRC bytes in the TS muxer, socket timeouts treated as failures in Companion downloads, and codec/extractor/socket cleanup in the transcoder (same logged-out IOS_PRODUCER source as Direct playback). Removed the unused `WAKE_LOCK` permission and the dead `video/` module scaffold.
+- **📚 Library flows off the main thread** — favorites, recents, search history and download reads run on `Dispatchers.IO`.
+- **📦 Signed release APK (3,455,019 bytes, v2 scheme, `versionCode 35`)** — minified/shrunk, stale Tera Radio ProGuard keeps removed, `allowBackup="false"`, no global cleartext flag, system-only trust anchors (user-supplied plain HTTP radio/HLS URLs still work).
 
 ### One-time migration from debug APKs
 The signed release uses the same signing key as Tera Radio (`CN=Tera Radio`) but debug builds are signed with the debug key, so Android will **not** upgrade over them. **Uninstall the debug APK once**, then install `TricklenetWorldTV-release-1.0.35.apk`. Library downloads, recents and settings stored in app-private storage are cleared by that uninstall; no account or server data is lost.
 
-SHA-256 (release 1.0.35): `46e89e91ecd457cc41bd20565a389cc08d89e78ac69b7178d7ab31060687abdb`
+SHA-256 (release 1.0.35): `82f95efd605b026f6dfc4bf6ac8947cc2e94ff290970199c4242b03aa05312c2`
 
 No background auto-updater, no telemetry/analytics/crash SDKs, no silent quality or data upgrades.
 
-## Current v1.0.31 debug features
+## Earlier v1.0.31 features
 - **🛠️ Critical fixes**: TTS settings apply immediately; Cruise fully stops playback on exit (no leftover audio/data) and mounts a `PlayerView` only on the settled page; unreachable fullscreen branch removed; direct-media probe retries a plain GET after HTTP 416; Companion saves the full `tricklenet://companion?host=...&port=...&secret=...&tier=...` invite; TTS requests/releases audio focus and auto-pauses when focus is lost
 - **📚 Cleaner 5-tab navigation**: Home / Search / Library / Companion / Modes — Downloads moved into **Library → ⬇️ Active** with a live badge on the Library icon and a "📥 Full manager" view; the top-bar data-saver pill is tappable and jumps to Modes
 - **🎢 Cruise polish**: tap the video to play/pause, thin playback progress bar, dismissible "⏭ Next video in 2s… (Cancel)" banner before auto-advance
@@ -84,18 +82,22 @@ No background auto-updater, no telemetry/analytics/crash SDKs, no silent quality
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable APK
-- Release: `app/build/outputs/apk/release/app-release.apk` → `/sdcard/Download/TricklenetWorldTV-release-1.0.32.apk`
-- Legacy debug: `/sdcard/Download/TricklenetWorldTV-debug-1.0.31.apk`
+- Release: `build/remote-outputs/app-release.apk` → copied to `/sdcard/Download/TricklenetWorldTV-release-1.0.35.apk` (3,455,019 bytes, SHA-256 `82f95efd605b026f6dfc4bf6ac8947cc2e94ff290970199c4242b03aa05312c2`).
+- Debug check build (not published): `build/remote-outputs/app-debug.apk`.
 
 ## Build
+Builds run remotely on Google Cloud Shell through the `gshell-android-offload` skill; the on-device shell has no Android SDK. Invoke the script with `bash` (no `/usr/bin/env` on-device):
 ```bash
 cd /data/user/0/ai.antigem/files/home/projects/tricklenet-internet-tv
-adev './gradlew :app:assembleRelease --console=plain'
-# debug only:
-adev './gradlew :app:assembleDebug --console=plain'
+OFFLOAD=/data/user/0/ai.antigem/files/home/.agents/skills/gshell-android-offload/scripts/offload.sh
+bash "$OFFLOAD" probe          # check Cloud Shell VM + SDK presence
+bash "$OFFLOAD" setup          # once per fresh Cloud Shell VM (installs SDK 37 into /tmp/android-sdk)
+bash "$OFFLOAD" build-debug    # compile check -> build/remote-outputs/app-debug.apk
+ALLOW_REMOTE_KEYSTORE=1 bash "$OFFLOAD" build-release   # signed release -> build/remote-outputs/app-release.apk
 ```
+The release keystore is uploaded only with `ALLOW_REMOTE_KEYSTORE=1` and scrubbed from `/tmp` immediately after the build.
 
 ## Notes
-- This is a debug build. Some YouTube links depend on reachable Piped/Invidious instances and YouTube edge behavior.
-- Companion relay is the low-bandwidth path: it fetches the **lowest** source quality and re-compresses to 16–36 kbps MPEG-TS (Dial-up/Low/Medium). It still needs a second device for real LAN testing (Termux/Python + `ffmpeg`).
+- Release artifacts are signed with the release keystore (`keystore.properties`, gitignored). Some YouTube links still depend on YouTube edge behavior and on-device egress IP; the app re-resolves and retries once automatically on 403.
+- Companion relay is the low-bandwidth path: it fetches the **lowest** source quality and re-compresses to 16–36 kbps MPEG-TS (Dial-up/Low/Medium). It still needs a second device for real LAN testing.
 - No background auto-updater. Update check opens the releases page only.

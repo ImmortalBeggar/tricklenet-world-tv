@@ -9,6 +9,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -57,8 +58,13 @@ object CompanionDownloader {
             BufferedOutputStream(FileOutputStream(tmp), 32 * 1024).use { fos ->
                 val buf = ByteArray(16 * 1024)
                 while (true) {
-                    if (stop()) return@withContext Result(false, error = "Cancelled")
-                    val n = try { inp.read(buf) } catch (e: java.net.SocketTimeoutException) { -1 }
+                    if (stop()) throw IOException("Cancelled")
+                    // A stalled socket is a failure, not EOF: never save a truncated .ts as complete.
+                    val n = try {
+                        inp.read(buf)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        throw IOException("Stream timed out after ${(socket?.soTimeout ?: 30_000) / 1000}s")
+                    }
                     if (n < 0) break
                     if (n == 0) continue
                     fos.write(buf, 0, n)

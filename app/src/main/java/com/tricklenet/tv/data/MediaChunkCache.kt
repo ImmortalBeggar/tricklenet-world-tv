@@ -41,12 +41,20 @@ class MediaChunkCache(context: Context) {
 
     /** Stable key for the same (video, format) across changing signed URLs. */
     fun keyFor(url: String, videoIdHint: String? = null): String? {
-        val u = runCatching { Uri.parse(url) }.getOrNull() ?: return null
-        if (u.scheme != "http" && u.scheme != "https") return null
-        val itag = u.getQueryParameter("itag") ?: return null
-        val mime = u.getQueryParameter("mime") ?: ""
-        val clen = u.getQueryParameter("clen") ?: ""
-        val raw = listOf(videoIdHint.orEmpty(), itag, mime, clen).joinToString("|")
+        if (url.isBlank()) return null
+        val u = runCatching { Uri.parse(url) }.getOrNull()
+        val ident = if (u != null && (u.scheme == "http" || u.scheme == "https")) {
+            val itag = u.getQueryParameter("itag")
+            if (itag != null) {
+                val mime = u.getQueryParameter("mime") ?: ""
+                val clen = u.getQueryParameter("clen") ?: ""
+                "$itag|$mime|$clen"
+            } else {
+                // No itag (mirror / direct links): key on stable path + id, not on expiring query tokens.
+                "u|${u.path.orEmpty()}|${u.getQueryParameter("id").orEmpty()}"
+            }
+        } else url
+        val raw = listOf(videoIdHint.orEmpty(), ident).joinToString("|")
         val digest = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(24)
     }
@@ -117,6 +125,7 @@ class MediaChunkCache(context: Context) {
 
     /** Reads one complete cached chunk, or null if missing. */
     fun readChunk(key: String, index: Long, totalHint: Long = -1L): ByteArray? {
+        if (key.isBlank()) return null
         val dir = dirFor(key)
         if (!dir.exists() || !hasChunk(key, index)) return null
         return synchronized(lockFor(key)) {
@@ -138,17 +147,20 @@ class MediaChunkCache(context: Context) {
 
     /** Writes one chunk at [index]; marks it present only when complete. */
     fun writeChunk(key: String, index: Long, bytes: ByteArray, totalHint: Long = -1L, eof: Boolean = false) {
-        if (bytes.isEmpty()) return
+        if (key.isBlank() || bytes.isEmpty()) return
         val dir = dirFor(key).apply { mkdirs() }
         synchronized(lockFor(key)) {
             val meta = readMeta(dir)
             val start = chunkStart(index)
-            val total = when {
+            var total = when {
                 totalHint > 0L -> totalHint
                 eof -> start + bytes.size
                 meta.total > start + CHUNK -> meta.total
                 else -> -1L
             }
+            // Early EOF before the advertised length: shrink the logical total to what really exists
+            // so the short final chunk is never padded with zero bytes.
+            if (eof && total > start + bytes.size) total = start + bytes.size
             runCatching {
                 RandomAccessFile(dataFile(dir), "rw").use { raf ->
                     if (total > 0L) {
@@ -159,7 +171,12 @@ class MediaChunkCache(context: Context) {
                     raf.seek(start)
                     raf.write(bytes)
                 }
-                val complete = eof || bytes.size >= CHUNK || (total > 0L && start + bytes.size >= total)
+                val expected = if (total > 0L) minOf(CHUNK, total - start).coerceAtLeast(0L) else bytes.size.toLong()
+                val complete = when {
+                    eof -> bytes.size.toLong() >= expected
+                    total > 0L -> bytes.size.toLong() >= expected
+                    else -> bytes.size >= CHUNK
+                }
                 if (complete) {
                     val bf = bitsFile(dir, total)
                     val arr = if (bf.exists()) bf.readBytes() else ByteArray(0)

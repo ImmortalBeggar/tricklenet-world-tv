@@ -231,10 +231,6 @@ object MediaDownloader {
                         kotlinx.coroutines.delay(400L * attempt)
                     }
                 }
-                if (clen <= 0L && written > 0L && attempt == 0) {
-                    // Unknown length: only finish if the last chunk was short / EOF was signalled.
-                    // openChunk returned 206 with fewer bytes than requested -> break.
-                }
                 val expected = minOf(chunkEnd - chunkStart + 1L, if (clen > 0L) clen - chunkStart else Long.MAX_VALUE)
                 if (written - chunkStart < expected && clen <= 0L) {
                     // Could be EOF on an un-sized stream; avoid an infinite loop.
@@ -263,6 +259,10 @@ object MediaDownloader {
         }
     }
 
+    /** Non-empty cache key shared by planFor and download so a blank key can never hit the cache root. */
+    private fun downloadKey(cache: MediaChunkCache, url: String, videoId: String, kind: String): String =
+        cache.keyFor(url, videoId)?.takeIf { it.isNotBlank() } ?: "dl-${videoId.take(24)}-$kind"
+
     /** Stable destination path for one track of a download. */
     fun fileFor(repo: LibraryRepository, videoId: String, tierLabel: String, kind: String, url: String): File =
         repo.fileForDownload(videoId, tierLabel, kind, extFor(url))
@@ -280,8 +280,8 @@ object MediaDownloader {
         val single = playable.audioOnly || v == null
         val singleUrl = if (single) (a ?: v) else null
         return Plan(
-            videoKey = if (!single && v != null) cache.keyFor(v, videoId).orEmpty() else "",
-            audioKey = (if (single) singleUrl else a)?.let { cache.keyFor(it, videoId) }.orEmpty(),
+            videoKey = if (!single && v != null) downloadKey(cache, v, videoId, "video") else "",
+            audioKey = (if (single) singleUrl else a)?.let { downloadKey(cache, it, videoId, "audio") }.orEmpty(),
             // Audio-only jobs must never count (or fetch) video bytes.
             totalBytes = (if (single) listOfNotNull(singleUrl) else listOfNotNull(v, a))
                 .sumOf { contentLengthFor(it).coerceAtLeast(0L) },
@@ -322,17 +322,20 @@ object MediaDownloader {
         val aUrl = playable.audioUrl
         if (vUrl == null && aUrl == null) return@withContext Result(false, error = "Nothing to download")
         val single = playable.audioOnly || (vUrl == null && aUrl != null)
-        val vKey = vUrl?.let { cache.keyFor(it, videoId) }.orEmpty()
-        val aKey = aUrl?.let { cache.keyFor(it, videoId) }.orEmpty()
+        val singleUrl = (aUrl ?: vUrl).orEmpty()
+        // Single-track sources always key under "audio" (matches planFor), whether the track is audio or video-only.
+        val singleKey = if (single) downloadKey(cache, singleUrl, videoId, "audio") else ""
+        val vKey = if (!single && vUrl != null) downloadKey(cache, vUrl, videoId, "video") else ""
+        val aKey = if (!single && aUrl != null) downloadKey(cache, aUrl, videoId, "audio") else ""
         var total = 0L
         var reused = 0L
         var videoFile: File? = null
         var audioFile: File? = null
         try {
             if (single) {
-                val url = (aUrl ?: vUrl)!!
+                val url = singleUrl
                 val f = fileFor(repo, videoId, tierLabel, "audio", url)
-                val (b, c) = fetchToFile(baseClient, cache, aKey, url, f,
+                val (b, c) = fetchToFile(baseClient, cache, singleKey, url, f,
                     { n, ch -> onProgress(n, ch) }, pause, cancel)
                 total += b; reused += c
                 audioFile = f

@@ -81,6 +81,8 @@ internal fun GshellSetupWizard(
     val ctx = LocalContext.current
     var role by remember { mutableStateOf(NodeRole.LOCAL) }
     var step by remember { mutableIntStateOf(0) }
+    var finished by remember { mutableStateOf(false) }
+    var collapsed by remember { mutableStateOf(false) }
     var nodeName by remember { mutableStateOf("gorky") }
     var account by remember { mutableStateOf("") }
     var allowTermuxHandoff by remember { mutableStateOf(false) }
@@ -134,7 +136,7 @@ internal fun GshellSetupWizard(
                     "Check routing with tnet nodes / tnet doctor. Cloud Shell has no stop API, so stop the session " +
                         "manually when finished. Re-run tnet setup NAME after a VM recycle. " +
                         "Framed-bytes bridge to TV playback is still experimental via Termux.",
-                    listOf("tnet nodes", "tnet doctor") + if (nodeOk) listOf("tnet setup ${shellArg(nodeName)}") else emptyList()
+                    listOf("tnet nodes", "tnet doctor") + if (nodeOk && wifiConsent) listOf("tnet setup ${shellArg(nodeName)}") else emptyList()
                 )
             )
         }
@@ -170,29 +172,92 @@ internal fun GshellSetupWizard(
         )
     }
 
-    val cur = steps[step.coerceIn(0, steps.lastIndex)]
+    val safeStep = step.coerceIn(0, steps.lastIndex)
+    val cur = steps[safeStep]
 
     WizardCard("gshell auto-setup wizard") {
         Text(
             "Runs in Termux via tnet / gshell · no account in APK · no always-on server · no billing",
             fontSize = 11.sp, color = Color(0xFF9FB0C9)
         )
+        // Completed + closed: stay collapsed instead of resetting to step 1 (old loop bug).
+        if (collapsed) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "✓ Setup wizard finished — your choices are saved.",
+                    fontSize = 12.sp, color = Color(0xFF86EFAC), modifier = Modifier.weight(1f)
+                )
+                SmallPill("Reopen") { collapsed = false; finished = false; step = 0 }
+            }
+            return@WizardCard
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (finished) "✓ All ${steps.size} steps reviewed" else "Step ${safeStep + 1} of ${steps.size} · ${role.label}",
+                fontSize = 11.sp, color = Color(0xFF9FB0C9), modifier = Modifier.weight(1f)
+            )
+            if (finished) SmallPill("Back to steps") { finished = false; step = safeStep }
+        }
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.horizontalScroll(rememberScrollState())
         ) {
             steps.indices.forEach { i ->
                 FilterChip(
-                    selected = step == i,
-                    onClick = { step = i },
+                    selected = !finished && safeStep == i,
+                    onClick = { step = i; finished = false },
                     label = { Text("${i + 1}", fontSize = 12.sp) }
                 )
             }
         }
+
+        if (finished) {
+            Text("You're all set", fontWeight = FontWeight.SemiBold, color = Color(0xFF7DD3FC), fontSize = 14.sp)
+            Text(
+                buildString {
+                    appendLine("Role: ${role.label}")
+                    if (role == NodeRole.CLOUDSHELL) {
+                        appendLine("Node: ${nodeName.ifBlank { "(not set)" }}")
+                        appendLine("Google account: ${account.ifBlank { "(not set)" }}")
+                        appendLine("Wi-Fi transfer consent: ${if (wifiConsent) "given" else "not given"}")
+                    }
+                    append("Relay URL: ${relayDraft.trim().ifBlank { "(not set — direct fallback)" }}")
+                },
+                fontSize = 12.sp, color = Color(0xFFD7E2F2)
+            )
+            Text(
+                when (role) {
+                    NodeRole.CLOUDSHELL ->
+                        "Next: in Termux run `bash ~/bin/gshell list` and `tnet doctor`, then copy the provision command from step 3. " +
+                            "Only HLS/plain URLs route through Cloud Shell; YouTube stays direct."
+                    NodeRole.COMPANION ->
+                        "Next: open the Companion tab on both phones, start the server on the fast phone, paste its invite here, then pick a tier."
+                    NodeRole.LOCAL ->
+                        "Nothing else to configure. Go back and play any video directly on this phone."
+                },
+                fontSize = 12.sp, color = Color(0xFFD7E2F2)
+            )
+            if (relayDraft.isNotBlank() && !isValidRelayBaseUrl(relayDraft)) {
+                Text(
+                    "Relay URL is invalid (needs http(s)://host:port) — playback will use direct fallback.",
+                    fontSize = 11.sp, color = Color(0xFFFFD38A)
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SmallPill("🔁 Run again") {
+                    finished = false; step = 0; wifiConsent = false
+                }
+                Button(onClick = { finished = false; collapsed = true; step = 0 }) {
+                    Text("Done — close wizard", fontSize = 12.sp)
+                }
+            }
+            return@WizardCard
+        }
+
         Text(cur.title, fontWeight = FontWeight.SemiBold, color = Color(0xFF7DD3FC), fontSize = 14.sp)
         Text(cur.body, fontSize = 12.sp, color = Color(0xFFD7E2F2))
 
-        if (step == 0) {
+        if (safeStep == 0) {
             NodeRole.entries.forEach { r ->
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { role = r; step = 0; wifiConsent = false },
@@ -210,7 +275,7 @@ internal fun GshellSetupWizard(
             }
         }
 
-        if (role == NodeRole.CLOUDSHELL && (step == 1 || step == 2 || step == 3)) {
+        if (role == NodeRole.CLOUDSHELL && (safeStep == 1 || safeStep == 2 || safeStep == 3)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(
                     value = account,
@@ -228,7 +293,7 @@ internal fun GshellSetupWizard(
                     supportingText = if (!nodeOk) ({ Text("Use letters, digits, _ or - (1–32 chars)", fontSize = 10.sp) }) else null,
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
-                if (step == 1 && (!accountOk || !nodeOk)) {
+                if (safeStep == 1 && (!accountOk || !nodeOk)) {
                     Text(
                         "Fill a valid email and node nickname to reveal the exact tnet add-node command.",
                         fontSize = 11.sp, color = Color(0xFFFFD38A)
@@ -241,7 +306,7 @@ internal fun GshellSetupWizard(
             }
         }
 
-        if (step == 2 && role == NodeRole.CLOUDSHELL) {
+        if (safeStep == 2 && role == NodeRole.CLOUDSHELL) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = wifiConsent, onCheckedChange = { wifiConsent = it })
                 Text(
@@ -256,8 +321,14 @@ internal fun GshellSetupWizard(
             )
         }
 
-        if (step == 2 && role == NodeRole.CLOUDSHELL && !wifiConsent) {
+        if (safeStep == 2 && role == NodeRole.CLOUDSHELL && !wifiConsent) {
             Text("Tick the Wi-Fi consent box to reveal `tnet setup`.", fontSize = 11.sp, color = Color(0xFFFFD38A))
+        }
+        if (safeStep == 3 && role == NodeRole.CLOUDSHELL && !wifiConsent) {
+            Text(
+                "Wi-Fi consent was not given in step 3, so `tnet setup` stays hidden here too. Go back to step 3 to enable it.",
+                fontSize = 11.sp, color = Color(0xFFFFD38A)
+            )
         }
 
         cur.commands.forEach { cmd ->
@@ -323,11 +394,17 @@ internal fun GshellSetupWizard(
             Text("Leave blank to fall back to direct playback.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (step > 0) SmallPill("Back") { step-- }
-            if (step < steps.lastIndex) SmallPill("Next") { step++ }
-            else SmallPill("Done") { step = 0 }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (safeStep > 0) SmallPill("Back") { step = safeStep - 1 }
+            if (safeStep < steps.lastIndex) {
+                SmallPill("Next") { step = safeStep + 1 }
+            } else {
+                Button(onClick = { finished = true }) { Text("Finish ✓", fontSize = 12.sp) }
+            }
             Spacer(Modifier.width(2.dp))
+            if (safeStep < steps.lastIndex) {
+                Text("Step ${safeStep + 1}/${steps.size}", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+            }
         }
     }
 }

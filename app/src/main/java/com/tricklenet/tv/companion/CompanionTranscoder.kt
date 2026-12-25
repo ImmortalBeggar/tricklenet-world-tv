@@ -6,6 +6,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.view.Surface
+import com.tricklenet.tv.data.STREAM_USER_AGENT
 import com.tricklenet.tv.data.TvLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -26,8 +27,9 @@ import java.util.concurrent.TimeUnit
  */
 object CompanionTranscoder {
     private const val INNER_TUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-    private const val CLIENT_VERSION = "20.10.38"
-    private const val UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+    // Same logged-out IOS_PRODUCER client used for direct playback (H.264/mp4a, no PO token).
+    private const val CLIENT_VERSION = "0.147.945"
+    private const val UA = STREAM_USER_AGENT
 
     class Resolved(val title: String, val videoUrl: String?, val audioUrl: String?)
 
@@ -49,8 +51,10 @@ object CompanionTranscoder {
     fun resolve(videoId: String): Resolved {
         val payload = JSONObject().apply {
             put("context", JSONObject().put("client", JSONObject().apply {
-                put("clientName", "ANDROID"); put("clientVersion", CLIENT_VERSION)
-                put("androidSdkVersion", 30); put("hl", "en"); put("gl", "US")
+                put("clientName", "IOS_PRODUCER"); put("clientVersion", CLIENT_VERSION)
+                put("deviceMake", "Apple"); put("deviceModel", "iPhone16,2")
+                put("osName", "iPhone"); put("osVersion", "18.3.2.22D82")
+                put("hl", "en"); put("gl", "US")
             }))
             put("videoId", videoId); put("contentCheckOk", true); put("racyCheckOk", true)
         }.toString()
@@ -185,122 +189,147 @@ object CompanionTranscoder {
     /**
      * Core streaming entry. Opens [out]; if [headerLine] is non-null writes the OK line after setup.
      */
-    fun stream(out: OutputStream, tier: CompanionTier, videoId: String, stop: () -> Boolean) {
+    fun stream(out: OutputStream, tier: CompanionTier, videoId: String, stop: () -> Boolean, onStarted: () -> Unit = {}) {
         val resolved = resolve(videoId)
+        val videoUrl = resolved.videoUrl ?: throw IOException("No video source")
 
-        // --- video source ---
-        val videoSrc = HttpMediaDataSource(resolved.videoUrl!!, client, UA)
-        val vExtractor = MediaExtractor()
-        vExtractor.setDataSource(videoSrc)
-        val vTrack = findTrack(vExtractor, "video/") ?: throw IOException("No video track in source")
-        val vFmtIn = vExtractor.getTrackFormat(vTrack)
-        vExtractor.selectTrack(vTrack)
-        val srcW = runCatching { vFmtIn.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(320)
-        val srcH = runCatching { vFmtIn.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(240)
-        val srcMime = vFmtIn.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
-
-        var encW = tier.width
-        var encH = tier.height
-        var vEncoder = tryCreateVideoEncoder(encW, encH, tier)
-        if (vEncoder == null) {
-            val candidates = listOf(48 to 32, 64 to 48, 128 to 96, 160 to 120)
-            for ((w, h) in candidates) {
-                vEncoder = tryCreateVideoEncoder(w, h, tier)
-                if (vEncoder != null) { encW = w; encH = h; break }
-            }
-        }
-        if (vEncoder == null) throw IOException("This phone has no usable H.264 encoder")
-        val encoder = vEncoder
-        val inputSurface: Surface = encoder.createInputSurface()
-
-        // Prepare audio source lazily: don't abort streaming if it fails.
+        var videoSrc: HttpMediaDataSource? = null
+        var vExtractor: MediaExtractor? = null
+        var encoder: MediaCodec? = null
+        var inputSurface: Surface? = null
+        var decoder: MediaCodec? = null
+        var audioSrc: HttpMediaDataSource? = null
         var audioExtractor: MediaExtractor? = null
         var audioDecoder: MediaCodec? = null
         var audioEncoder: MediaCodec? = null
-        run {
-            val au = resolved.audioUrl ?: return@run
-            try {
-                val aSrc = HttpMediaDataSource(au, client, UA)
-                val ex = MediaExtractor()
-                ex.setDataSource(aSrc)
-                val tr = findTrack(ex, "audio/") ?: return@run
-                val fmt = ex.getTrackFormat(tr)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return@run
-                val sr = runCatching { fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44100)
-                val ch = runCatching { fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1)
-                val enc = tryCreateAudioEncoder(sr, ch, tier) ?: return@run
-                val dec = try {
-                    MediaCodec.createDecoderByType(mime).also { it.configure(fmt, null, null, 0) }
-                } catch (_: Exception) { enc.release(); return@run }
-                ex.selectTrack(tr)
-                audioExtractor = ex
-                audioDecoder = dec
-                audioEncoder = enc
-            } catch (_: Exception) {
-                audioEncoder?.release()
-                audioEncoder = null; audioDecoder = null; audioExtractor = null
-            }
-        }
-        val hasAudio = audioEncoder != null
+        var audioThread: Thread? = null
+        var muxer: TsMuxer? = null
+        var encoderDoneLatch: java.util.concurrent.CountDownLatch? = null
 
-        val muxer = TsMuxer(out)
-        muxer.declareTracks(true, hasAudio)
+        try {
+            // --- video source ---
+            val vs = HttpMediaDataSource(videoUrl, client, UA)
+            videoSrc = vs
+            val ve = MediaExtractor()
+            vExtractor = ve
+            ve.setDataSource(vs)
+            val vTrack = findTrack(ve, "video/") ?: throw IOException("No video track in source")
+            val vFmtIn = ve.getTrackFormat(vTrack)
+            ve.selectTrack(vTrack)
+            val srcW = runCatching { vFmtIn.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(320)
+            val srcH = runCatching { vFmtIn.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(240)
+            val srcMime = vFmtIn.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
 
-        // Send handshake OK now that we know sizes/audio (encoders are configured but not started).
-        out.write("OK|${CompanionWire.sanitize(resolved.title)}|$encW|$encH|${tier.fps}|${if (hasAudio) 1 else 0}\n".toByteArray(Charsets.UTF_8))
-        out.flush()
-
-        val encoderError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
-        val encoderDone = java.util.concurrent.CountDownLatch(1)
-        var csd0: ByteArray? = null
-        var csd1: ByteArray? = null
-
-        encoder.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
-            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                try {
-                    val buf = codec.getOutputBuffer(index)
-                    if (buf != null && info.size > 0) {
-                        val data = ByteArray(info.size)
-                        buf.position(info.offset)
-                        buf.get(data, 0, info.size)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                            if (csd0 == null) { csd0 = data; muxer.setVideoConfig(csd0, csd1) }
-                        } else {
-                            val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                            muxer.writeVideo(data, info.presentationTimeUs, key)
-                        }
-                    }
-                    codec.releaseOutputBuffer(index, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) encoderDone.countDown()
-                } catch (t: Throwable) {
-                    encoderError.set(t)
-                    encoderDone.countDown()
-                    try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+            var encW = tier.width
+            var encH = tier.height
+            var vEncoder = tryCreateVideoEncoder(encW, encH, tier)
+            if (vEncoder == null) {
+                val candidates = listOf(48 to 32, 64 to 48, 128 to 96, 160 to 120)
+                for ((w, h) in candidates) {
+                    vEncoder = tryCreateVideoEncoder(w, h, tier)
+                    if (vEncoder != null) { encW = w; encH = h; break }
                 }
             }
-            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                encoderError.set(e)
-                encoderDone.countDown()
-            }
-            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                val c0 = format.getByteBuffer("csd-0")?.let { b -> ByteArray(b.remaining()).also { b.get(it) } }
-                val c1 = format.getByteBuffer("csd-1")?.let { b -> ByteArray(b.remaining()).also { b.get(it) } }
-                if (c0 != null) { csd0 = c0; csd1 = c1; muxer.setVideoConfig(c0, c1) }
-            }
-        })
+            if (vEncoder == null) throw IOException("This phone has no usable H.264 encoder")
+            val enc = vEncoder
+            encoder = enc
+            val surface = enc.createInputSurface()
+            inputSurface = surface
 
-        val decoder: MediaCodec = try {
-            MediaCodec.createDecoderByType(srcMime).also { it.configure(vFmtIn, inputSurface, null, 0) }
-        } catch (e: Exception) {
-            encoder.release()
-            throw IOException("No decoder for $srcMime (${srcW}x$srcH): ${e.message}")
-        }
+            // Prepare audio source lazily: don't abort streaming if it fails.
+            run {
+                val au = resolved.audioUrl ?: return@run
+                var aSrc: HttpMediaDataSource? = null
+                var ex: MediaExtractor? = null
+                var dec: MediaCodec? = null
+                var aEnc: MediaCodec? = null
+                try {
+                    aSrc = HttpMediaDataSource(au, client, UA)
+                    ex = MediaExtractor()
+                    ex.setDataSource(aSrc)
+                    val tr = findTrack(ex, "audio/") ?: throw IOException("no audio track")
+                    val fmt = ex.getTrackFormat(tr)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: throw IOException("no audio mime")
+                    val sr = runCatching { fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44100)
+                    val ch = runCatching { fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(1)
+                    aEnc = tryCreateAudioEncoder(sr, ch, tier) ?: throw IOException("no audio encoder")
+                    dec = MediaCodec.createDecoderByType(mime).also { it.configure(fmt, null, null, 0) }
+                    ex.selectTrack(tr)
+                    audioSrc = aSrc
+                    audioExtractor = ex
+                    audioDecoder = dec
+                    audioEncoder = aEnc
+                    // Ownership transferred to the stream-level cleanup fields.
+                    aSrc = null; ex = null; dec = null; aEnc = null
+                } catch (_: Exception) {
+                    runCatching { aEnc?.release() }
+                    runCatching { dec?.release() }
+                    runCatching { ex?.release() }
+                    runCatching { aSrc?.close() }
+                    audioSrc = null; audioExtractor = null; audioDecoder = null; audioEncoder = null
+                }
+            }
+            val hasAudio = audioEncoder != null
 
-        var audioThread: Thread? = null
-        try {
-            encoder.start()
-            decoder.start()
+            val mux = TsMuxer(out)
+            muxer = mux
+            mux.declareTracks(true, hasAudio)
+
+            // Send handshake OK now that we know sizes/audio (encoders are configured but not started).
+            out.write("OK|${CompanionWire.sanitize(resolved.title)}|$encW|$encH|${tier.fps}|${if (hasAudio) 1 else 0}\n".toByteArray(Charsets.UTF_8))
+            out.flush()
+            onStarted()
+
+            val encoderError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+            val encoderDone = java.util.concurrent.CountDownLatch(1)
+            encoderDoneLatch = encoderDone
+            var csd0: ByteArray? = null
+            var csd1: ByteArray? = null
+
+            enc.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    try {
+                        val buf = codec.getOutputBuffer(index)
+                        if (buf != null && info.size > 0) {
+                            val data = ByteArray(info.size)
+                            buf.position(info.offset)
+                            buf.get(data, 0, info.size)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                if (csd0 == null) { csd0 = data; mux.setVideoConfig(csd0, csd1) }
+                            } else {
+                                val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                mux.writeVideo(data, info.presentationTimeUs, key)
+                            }
+                        }
+                        codec.releaseOutputBuffer(index, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) encoderDone.countDown()
+                    } catch (t: Throwable) {
+                        encoderError.set(t)
+                        encoderDone.countDown()
+                        try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                    }
+                }
+                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    encoderError.set(e)
+                    encoderDone.countDown()
+                }
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    val c0 = format.getByteBuffer("csd-0")?.let { b -> ByteArray(b.remaining()).also { b.get(it) } }
+                    val c1 = format.getByteBuffer("csd-1")?.let { b -> ByteArray(b.remaining()).also { b.get(it) } }
+                    if (c0 != null) { csd0 = c0; csd1 = c1; mux.setVideoConfig(c0, c1) }
+                }
+            })
+
+            val dec = try {
+                MediaCodec.createDecoderByType(srcMime).also { it.configure(vFmtIn, surface, null, 0) }
+            } catch (e: Exception) {
+                throw IOException("No decoder for $srcMime (${srcW}x${srcH}): ${e.message}")
+            }
+            decoder = dec
+
+            enc.start()
+            dec.start()
 
             // Start audio thread after video is ready.
             if (hasAudio) {
@@ -317,9 +346,9 @@ object CompanionTranscoder {
                                 val data = ByteArray(info.size)
                                 buf.position(info.offset); buf.get(data, 0, info.size)
                                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                                    muxer.setAudioConfig(data)
+                                    mux.setAudioConfig(data)
                                 } else if (data.size != 2 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                    muxer.writeAudio(data, info.presentationTimeUs)
+                                    mux.writeAudio(data, info.presentationTimeUs)
                                 }
                             }
                             codec.releaseOutputBuffer(index, false)
@@ -330,7 +359,7 @@ object CompanionTranscoder {
                     override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) { auDone.set(e) }
                     override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                         val asc = format.getByteBuffer("csd-0")?.let { b -> ByteArray(b.remaining()).also { b.get(it) } }
-                        if (asc != null && asc.isNotEmpty()) muxer.setAudioConfig(asc)
+                        if (asc != null && asc.isNotEmpty()) mux.setAudioConfig(asc)
                     }
                 })
                 auEnc.start()
@@ -339,24 +368,23 @@ object CompanionTranscoder {
                 }, "companion-audio").apply { isDaemon = true; start() }
             }
 
-            runVideoLoop(vExtractor, decoder, encoder, encoderError, encoderDone, tier.fps, stop)
-            if (stop()) {
-                // client disconnected; just unwind
-            }
+            runVideoLoop(ve, dec, enc, encoderError, encoderDone, tier.fps, stop)
             val err = encoderError.get()
             if (err != null) throw IOException("Encoder: ${err.message ?: err.javaClass.simpleName}")
         } finally {
-            try { encoder.signalEndOfInputStream() } catch (_: Exception) {}
-            try { encoderDone.await(4, TimeUnit.SECONDS) } catch (_: Exception) {}
+            try { encoder?.signalEndOfInputStream() } catch (_: Exception) {}
+            try { encoderDoneLatch?.await(4, TimeUnit.SECONDS) } catch (_: Exception) {}
             audioThread?.let { runCatching { it.join(2500) } }
-            runCatching { decoder.stop() }; runCatching { decoder.release() }
-            runCatching { encoder.stop() }; runCatching { encoder.release() }
+            runCatching { decoder?.stop() }; runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }; runCatching { encoder?.release() }
             audioDecoder?.let { runCatching { it.stop() }; runCatching { it.release() } }
             audioEncoder?.let { runCatching { it.stop() }; runCatching { it.release() } }
             audioExtractor?.let { runCatching { it.release() } }
-            runCatching { vExtractor.release() }
-            runCatching { videoSrc.close() }
-            muxer.close()
+            audioSrc?.let { runCatching { it.close() } }
+            vExtractor?.let { runCatching { it.release() } }
+            videoSrc?.let { runCatching { it.close() } }
+            inputSurface?.let { runCatching { it.release() } }
+            muxer?.let { runCatching { it.close() } }
             runCatching { out.close() }
         }
     }

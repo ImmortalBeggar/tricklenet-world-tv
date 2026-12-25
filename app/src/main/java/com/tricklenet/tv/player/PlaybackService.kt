@@ -98,7 +98,8 @@ class PlaybackService : MediaSessionService() {
             .setChannelId("tv_media_session")
             .setChannelName(R.string.tv_media_session_channel)
             .build()
-        provider.setSmallIcon(android.R.drawable.ic_media_play)
+        // App vector icon (white glyph) works as a status-bar small icon on every OEM.
+        provider.setSmallIcon(R.drawable.ic_tv)
         setMediaNotificationProvider(provider)
         val buttons = customNotificationButtons()
         val mediaSession = MediaSession.Builder(this, player)
@@ -122,6 +123,9 @@ class PlaybackService : MediaSessionService() {
         session?.let { removeSession(it) }
         session?.release()
         session = null
+        // Release the process-wide player once nothing is attached to it (avoids leaking it
+        // forever after the service is destroyed with the Activity already gone).
+        if (activityRefs == 0) releaseSharedPlayer()
         super.onDestroy()
     }
 
@@ -145,6 +149,32 @@ class PlaybackService : MediaSessionService() {
         @Volatile
         var isActive: Boolean = false
             private set
+
+        /** Number of live HomeActivity instances holding the shared player. */
+        @Volatile
+        private var activityRefs: Int = 0
+
+        /** HomeActivity calls this in onCreate after [obtain] so the player survives until it dies. */
+        fun attachActivity() {
+            synchronized(this) { activityRefs++ }
+        }
+
+        /** HomeActivity calls this in onDestroy; releases the player if the service is already gone. */
+        fun detachActivity() {
+            val release = synchronized(this) {
+                activityRefs = (activityRefs - 1).coerceAtLeast(0)
+                activityRefs == 0 && !isActive
+            }
+            if (release) releaseSharedPlayer()
+        }
+
+        private fun releaseSharedPlayer() {
+            synchronized(this) {
+                val p = sharedPlayer ?: return
+                sharedPlayer = null
+                runCatching { p.release() }
+            }
+        }
 
         /**
          * Custom notification buttons. Media3 only keeps CommandButtons whose
@@ -197,8 +227,14 @@ class PlaybackService : MediaSessionService() {
          */
         @UnstableApi
         fun start(context: Context) {
-            @Suppress("DEPRECATION")
-            context.startService(Intent(context, PlaybackService::class.java))
+            try {
+                // Plain startService from a visible Activity: Media3 promotes the service to the
+                // foreground itself once playback engages. Swallow background-start rejections.
+                @Suppress("DEPRECATION")
+                context.startService(Intent(context, PlaybackService::class.java))
+            } catch (_: Exception) {
+                // Background start not allowed (Android 8+); playback UI will start it next time.
+            }
         }
     }
 }

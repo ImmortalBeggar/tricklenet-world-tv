@@ -46,10 +46,10 @@ internal fun DownloadsTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            DlSectionCard("📥 Currently downloading") {
+            DlSectionCard("📥 Active download queue") {
                 Text(
                     "Reuses bytes already buffered during playback — no double download. " +
-                        "One transfer at a time to protect your 10–20 kbps link.",
+                        "One transfer at a time to protect your link; finished downloads move to Saved below.",
                     fontSize = 12.sp, color = Color(0xFF9FB0C9),
                 )
                 Spacer(Modifier.height(6.dp))

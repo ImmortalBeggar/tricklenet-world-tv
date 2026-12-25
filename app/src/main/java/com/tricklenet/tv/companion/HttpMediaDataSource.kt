@@ -41,10 +41,44 @@ class HttpMediaDataSource(
             if (!resp.isSuccessful) throw IOException("source HTTP ${resp.code}")
             val cr = resp.header("Content-Range", "")
             Regex("/(\\d+)$").find(cr ?: "")?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { if (it > 0) totalSize = it }
-            val body = resp.body?.bytes() ?: throw IOException("empty source body")
-            window = body
+            val body = resp.body ?: throw IOException("empty source body")
+            val want = minOf((endInclusive - start + 1).coerceAtLeast(1L), windowSize.toLong()).toInt()
+            val buf = ByteArray(want)
+            var n = 0
+            var skipped = 0L
+            // A server that ignores Range responds 200 with the whole file from byte 0:
+            // skip forward to the requested position instead of returning wrong bytes.
+            val skip = if (resp.code == 200) start else 0L
+            body.byteStream().use { ins ->
+                while (skipped < skip) {
+                    val r = ins.skip(skip - skipped)
+                    if (r <= 0) break
+                    skipped += r
+                }
+                while (n < want) {
+                    val r = ins.read(buf, n, want - n)
+                    if (r < 0) break
+                    n += r
+                }
+            }
+            if (n == 0 && skip == 0L) throw IOException("empty source body")
+            window = if (n == buf.size) buf else buf.copyOf(n)
+            if (skip > 0 && skipped < skip) {
+                // 200 response ended before the requested offset: file is shorter than the window start.
+                window = ByteArray(0)
+                windowStart = start
+                totalSize = skipped
+                return@use
+            }
             windowStart = start
-            if (totalSize < 0) totalSize = start + body.size
+            if (totalSize < 0) {
+                val cl = body.contentLength()
+                totalSize = when {
+                    resp.code == 200 && cl > 0 -> cl
+                    n < want -> start + n
+                    else -> -1L
+                }
+            }
         }
     }
 

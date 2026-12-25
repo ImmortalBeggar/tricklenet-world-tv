@@ -112,7 +112,6 @@ object CompanionWire {
         return Triple(host, port, secret)
     }
 
-    fun inviteParseFromShort(ignored: String, secret: String, port: Int): Pair<String, String> = "" to secret
 
     /** Builds the URI ExoPlayer's PeerVideoDataSource expects for a given video. */
     fun streamUri(host: String, port: Int, secret: String, tier: String, videoId: String): String =
