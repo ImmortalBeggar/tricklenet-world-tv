@@ -1,6 +1,6 @@
 # Tricklenet World TV — CODEBASE_BUNDLE.md
 
-Single plain-text review bundle for `com.tricklenet.tv` (snapshot; current release v1.0.34, versionCode 34 — see repository source for latest per-file sources).
+Single plain-text review bundle for `com.tricklenet.tv` (snapshot; current release v1.0.35, versionCode 35 — see repository source for latest per-file sources).
 
 Purpose: let an external AI reviewer read the directory tree, AndroidManifest.xml, build configuration, and the complete source of the Cruise mode player, TTS controller, web search classifier, and UI screens without cloning the repo.
 

@@ -96,8 +96,7 @@ internal fun GshellSetupWizard(
     val steps: List<WizardStep> = when (role) {
         NodeRole.CLOUDSHELL -> {
             val preflight = buildList {
-                add("python3 ~/bin/gshell list")
-                add("python3 ~/bin/gshell doctor")
+                add("bash ~/bin/gshell list")
                 add("tnet doctor")
                 if (accountOk && nodeOk) {
                     add("tnet add-node ${shellArg(nodeName)} --kind cloudshell --account ${shellArg(account)} --priority 10")
@@ -114,17 +113,20 @@ internal fun GshellSetupWizard(
                 ),
                 WizardStep(
                     "2 · Preflight + one-time Google auth",
-                    "In Termux install gshell and tnet (e.g. pip3 install tnet), run doctor, then authorize once in " +
-                        "the browser when gshell/tnet asks. Authorisation is NOT passed automatically by this app and " +
-                        "no OAuth or account linking happens inside this APK.",
+                    "In Termux, gshell is a Bash script: run `bash ~/bin/gshell list` (never `python3 ~/bin/gshell`, which " +
+                        "gives a SyntaxError; gshell has no `doctor` subcommand). Check tnet with `tnet doctor`, then " +
+                        "authorize once in the browser when gcloud/gshell asks. Authorisation is NOT passed automatically " +
+                        "by this app and no OAuth or account linking happens inside this APK.",
                     preflight
                 ),
                 WizardStep(
                     "3 · Provision the node (Wi-Fi + consent)",
-                    "tnet setup ships the phone→node tar (≈47 KB) over stdin via base64. " +
+                    "tnet setup ships the phone→node tar (~55 KB) over stdin via base64. " +
                         "Note: tnet setup may also download ~40 MB static ffmpeg on the node. " +
                         "It installs a durable static ffmpeg in ~/.tricklenet/bin because Cloud Shell recycles /usr/bin " +
-                        "packages (exit 234 'Output file does not contain any stream'), then verifies by actually probing.",
+                        "packages (exit 234 'Output file does not contain any stream'), then verifies by actually probing. " +
+                        "The node's \$HOME needs free space (check `df -h ~` on the node); a full disk is reported clearly, " +
+                        "never left half-installed.",
                     provision
                 ),
                 WizardStep(
@@ -243,7 +245,7 @@ internal fun GshellSetupWizard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = wifiConsent, onCheckedChange = { wifiConsent = it })
                 Text(
-                    "I am on Wi-Fi and consent to transferring ~47 KB to this node now",
+                    "I am on Wi-Fi and consent to transferring ~55 KB to this node now",
                     fontSize = 12.sp, modifier = Modifier.weight(1f)
                 )
             }
