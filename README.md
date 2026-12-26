@@ -2,7 +2,24 @@
 
 `com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
 
-## Current v1.0.35 signed release
+## Current v1.0.37 signed release
+- **💥 Fixed post-search playback crash**: restored `<uses-permission android:name="android.permission.WAKE_LOCK" />` (removed in `v1.0.35` while `PlaybackService` used `C.WAKE_MODE_NETWORK`), guarded `setWakeMode` safely, deduplicated search & web-search results + added index-safe Compose `LazyColumn` keys (`itemsIndexed`), detached `PlayerView` cleanly on tab switch (`onRelease`), rethrew coroutine `CancellationException`, and excluded `.m3u8`/`.m3u` manifests from byte-range chunk caching.
+- **⬇️ Direct download from Search & Recents**: added a `⬇️` Download button directly on every `VideoRow` card with live queue progress & `✅ Saved` state, opening the Transcript / Audio / Video picker without interrupting ongoing playback.
+- **✨ Search & Player UX**: added Clear (`✕`) button inside the search box, result count & endpoint badge, inline resolving spinner over the player card, and 1-tap `🔄 Retry play` / `🎧 Audio only` / `⬇️ Download` / `🩺 Doctor` recovery actions on playback errors.
+- **📦 Signed release APK (3,406,267 bytes, v2 scheme, `versionCode 37`)** — built locally via `adev` (`:app:assembleRelease`, minified/shrunk with R8).
+
+SHA-256 (release 1.0.37): `41a1e99d8962ebcfd648a817121b1f2cf3f8365ed4e1534434133759fb785942`
+
+## Previous v1.0.36 signed release
+- **🔐 Compact TLS 1.2 fallback (`TricklenetNet`)**: automatically detects TLS 1.3 handshake/EOF drops or socket timeouts on throttled/restricted mobile networks and switches requests, ExoPlayer streams, downloads, and Companion streams to compact TLS 1.2 (`TLSv1.2`), connecting reliably where TLS 1.3 stalls.
+- **🔎 Fast, honest search on slow links**: removed dead Piped/Invidious mirrors, fixed channel search (`SearchMode.CHANNEL` now queries `searchQuery`) and URL metadata lookup (`SearchMode.URL` uses lightweight `oembed`), supports YouTube `/live/` URLs and `lockupViewModel` items, caches recent queries, skips >100s YouTube `youtubei/v1/search` stalls in favor of lightweight Piped search in low-data presets or after timeout, and shows diagnostic status + keyboard `Search`/Retry/Web buttons in the UI.
+- **🎞️ Unbroken chunk-cached playback**: fixed `CachedStreamDataSource` returning only the first 256 KB chunk length (or `0L` on `LENGTH_UNSET`), which previously cut off playback after chunk 0 on `2G`, `Audio only`, and `Tricklenet 💦` presets. Now chains seamlessly across 256 KB chunks and parses `Content-Range` total lengths.
+- **⚡ Resilient playback & downloads**: Piped/Invidious fallback preserves `videoMuxed = false` + `adaptiveVideo`/`adaptiveAudio`; slow-link preflight timeouts no longer trigger the 12-request `retryFreshForCurrent()` cascade (reserved for HTTP 403/410); `DefaultLoadControl` reduces rebuffer stalls; HLS `.m3u8` URLs are recognized in direct probing and 403 retry logic; fixed `DownloadManager.enqueue()` so failed downloads restart immediately on retry; host-aware headers avoid leaking YouTube headers to non-YouTube URLs.
+- **📦 Signed release APK (3,389,855 bytes, v2 scheme, `versionCode 36`)** — built locally via `adev` (`:app:assembleRelease`, minified/shrunk with R8).
+
+SHA-256 (release 1.0.36): `b22c3253d2167d547140db4614d09d1db12981be7a43c60b02f4d94ac273be99`
+
+## Previous v1.0.35 signed release
 - **🎢 Cruise mode readability + instant swipe** — light title/meta/status text on the dark reel background (no more dark-on-dark). The player is a single persistent `PlayerView` reused for every item; swapping the settled page cancels the in-flight resolve, immediately stops and clears the old stream, and starts the new item — no lag or leftover audio from the previous video. The auto-advance countdown captures its target page up front and can be cancelled.
 - **⚡ Normal preset: direct browser-like fetch + lowest tracks** — Normal playback now fetches the signed media URL directly with an uncapped/open-ended OkHttp range request (no embedded WebView, no ads, no 256 KB windowing) and ExoPlayer's full buffering. Resolution is locked to the lowest adaptive video (144p) merged with the lowest adaptive audio, falling back to the lowest progressive muxed stream — cutting startup buffering on good networks. Other presets keep the 256 KB chunk cache; downloads still use the chunk cache.
 - **📥 Active download queue clears on success** — completed/cancelled jobs leave the active queue immediately (saved files stay in Library → Saved); the tab is now "Active download queue". Queue persistence is mutex-protected and throttled, interrupted jobs load as Paused, and mid-download 403/410 refreshes the signed URL once, keeping `.part` data when the format is unchanged.
@@ -82,20 +99,16 @@ No background auto-updater, no telemetry/analytics/crash SDKs, no silent quality
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable APK
-- Release: `build/remote-outputs/app-release.apk` → copied to `/sdcard/Download/TricklenetWorldTV-release-1.0.35.apk` (3,455,019 bytes, SHA-256 `82f95efd605b026f6dfc4bf6ac8947cc2e94ff290970199c4242b03aa05312c2`).
-- Debug check build (not published): `build/remote-outputs/app-debug.apk`.
+- Release: `app/build/outputs/apk/release/app-release.apk` → copied to `/sdcard/Download/TricklenetWorldTV-release-1.0.37.apk` (3,406,267 bytes, SHA-256 `41a1e99d8962ebcfd648a817121b1f2cf3f8365ed4e1534434133759fb785942`).
+- Debug check build (not published): `app/build/outputs/apk/debug/app-debug.apk` (24,478,414 bytes).
 
 ## Build
-Builds run remotely on Google Cloud Shell through the `gshell-android-offload` skill; the on-device shell has no Android SDK. Invoke the script with `bash` (no `/usr/bin/env` on-device):
+Can be built locally on-device with `adev` (Ubuntu container with OpenJDK 21 + Android SDK 37) or remotely via `gshell-android-offload`:
 ```bash
 cd /data/user/0/ai.antigem/files/home/projects/tricklenet-internet-tv
-OFFLOAD=/data/user/0/ai.antigem/files/home/.agents/skills/gshell-android-offload/scripts/offload.sh
-bash "$OFFLOAD" probe          # check Cloud Shell VM + SDK presence
-bash "$OFFLOAD" setup          # once per fresh Cloud Shell VM (installs SDK 37 into /tmp/android-sdk)
-bash "$OFFLOAD" build-debug    # compile check -> build/remote-outputs/app-debug.apk
-ALLOW_REMOTE_KEYSTORE=1 bash "$OFFLOAD" build-release   # signed release -> build/remote-outputs/app-release.apk
+adev './gradlew :app:assembleDebug --console=plain'
+adev './gradlew :app:assembleRelease --console=plain'
 ```
-The release keystore is uploaded only with `ALLOW_REMOTE_KEYSTORE=1` and scrubbed from `/tmp` immediately after the build.
 
 ## Notes
 - Release artifacts are signed with the release keystore (`keystore.properties`, gitignored). Some YouTube links still depend on YouTube edge behavior and on-device egress IP; the app re-resolves and retries once automatically on 403.

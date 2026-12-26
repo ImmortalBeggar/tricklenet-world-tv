@@ -206,7 +206,7 @@ class DownloadManager(
             jobs.value = listOf(job) + jobs.value.filterNot { it.key == key }
         }
         schedulePersist(true)
-        if (existing == null) pump()
+        pump(job.key)
         return job
     }
 

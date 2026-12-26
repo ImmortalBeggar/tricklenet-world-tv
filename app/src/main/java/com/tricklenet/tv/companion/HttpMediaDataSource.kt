@@ -1,6 +1,7 @@
 package com.tricklenet.tv.companion
 
 import android.media.MediaDataSource
+import com.tricklenet.tv.data.TricklenetNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -16,6 +17,7 @@ class HttpMediaDataSource(
     private val userAgent: String,
     private val referer: String = "https://www.youtube.com/",
 ) : MediaDataSource() {
+    private val tls12Client: OkHttpClient by lazy { TricklenetNet.tls12Sibling(client) }
     private val windowSize = 512 * 1024
     private var windowStart = -1L
     private var window = ByteArray(0)
@@ -37,7 +39,7 @@ class HttpMediaDataSource(
             .header("Accept-Encoding", "identity")
             .header("Range", "bytes=$start-$endInclusive")
             .build()
-        client.newCall(req).execute().use { resp ->
+        TricklenetNet.execute(client, tls12Client, req, "COMPANION") { resp ->
             if (!resp.isSuccessful) throw IOException("source HTTP ${resp.code}")
             val cr = resp.header("Content-Range", "")
             Regex("/(\\d+)$").find(cr ?: "")?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { if (it > 0) totalSize = it }
@@ -68,7 +70,7 @@ class HttpMediaDataSource(
                 window = ByteArray(0)
                 windowStart = start
                 totalSize = skipped
-                return@use
+                return@execute
             }
             windowStart = start
             if (totalSize < 0) {

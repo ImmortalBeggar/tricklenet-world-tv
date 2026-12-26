@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
@@ -210,10 +211,21 @@ class PlaybackService : MediaSessionService() {
                 sharedPlayer?.let { return it }
                 val app = context.applicationContext
                 val repo = VideoRepository(app)
+                val loadControl = DefaultLoadControl.Builder()
+                    // Low-latency start + smaller target buffer so slow/2G streams engage quickly.
+                    .setBufferDurationsMs(5_000, 30_000, 1_200, 2_500)
+                    .build()
                 val player = ExoPlayer.Builder(app)
+                    .setLoadControl(loadControl)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(repo.mediaDataSourceFactory()))
                     .build()
-                    .apply { setWakeMode(C.WAKE_MODE_NETWORK) }
+                    .apply {
+                        if (app.checkSelfPermission(android.Manifest.permission.WAKE_LOCK) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            runCatching { setWakeMode(C.WAKE_MODE_NETWORK) }
+                        }
+                    }
                 sharedPlayer = player
                 return player
             }

@@ -75,6 +75,76 @@ private fun alternateEdgeUrls(url: String): List<String> {
     return listOf("1", "2", "3", "4", "5").filter { it != cur }.map { n -> url.replaceFirst("://$host", "://rr$n$rest") }
 }
 
+internal class HttpStatusException(val code: Int, val host: String) :
+    java.io.IOException("HTTP $code while opening stream (host=$host)")
+
+/**
+ * Compact TLS 1.2 fallback + shared OkHttp execution helper.
+ * On slow/restricted mobile links, modern TLS 1.3 ClientHellos (>1.5 KB with PQ keyshare)
+ * frequently stall or drop with SSLEOFError, whereas a single-packet TLS 1.2 ClientHello
+ * connects in <1s. Once a TLS/handshake error occurs, [preferTls12] stays on for the session.
+ */
+internal object TricklenetNet {
+    val tls12Specs: List<okhttp3.ConnectionSpec> = listOf(
+        okhttp3.ConnectionSpec.Builder(okhttp3.ConnectionSpec.MODERN_TLS)
+            .tlsVersions(okhttp3.TlsVersion.TLS_1_2)
+            .build(),
+        okhttp3.ConnectionSpec.CLEARTEXT,
+    )
+
+    @Volatile var preferTls12: Boolean = false
+
+    fun isYouTubeHost(host: String?): Boolean {
+        val h = host?.lowercase() ?: return false
+        return h.endsWith("youtube.com") || h.endsWith("googlevideo.com") ||
+            h.endsWith("ytimg.com") || h.endsWith("youtu.be")
+    }
+
+    fun isTlsOrHandshakeTimeout(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            if (cur is javax.net.ssl.SSLException) return true
+            val msg = cur.message.orEmpty().lowercase()
+            if (cur is java.net.SocketTimeoutException &&
+                (msg.contains("handshake") || msg.contains("ssl") || msg.contains("connect"))
+            ) return true
+            if (msg.contains("unexpected eof") || msg.contains("connection reset") || msg.contains("handshake")) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    fun isTransientNetworkError(e: Throwable): Boolean =
+        isTlsOrHandshakeTimeout(e) ||
+            e is java.net.SocketTimeoutException ||
+            e is java.io.InterruptedIOException ||
+            e is java.net.SocketException
+
+    fun tls12Sibling(base: OkHttpClient): OkHttpClient =
+        base.newBuilder().connectionSpecs(tls12Specs).build()
+
+    inline fun <T> execute(
+        primary: OkHttpClient,
+        tls12: OkHttpClient,
+        req: Request,
+        tag: String = "NET",
+        block: (Response) -> T,
+    ): T {
+        val first = if (preferTls12) tls12 else primary
+        return try {
+            first.newCall(req).execute().use(block)
+        } catch (e: Exception) {
+            if (first !== tls12 && (isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+                preferTls12 = true
+                TvLog.add(tag, "TLS fallback -> TLS 1.2 (${e.javaClass.simpleName})")
+                tls12.newCall(req).execute().use(block)
+            } else {
+                throw e
+            }
+        }
+    }
+}
+
 class TricklenetOkHttpDataSource(
     private val client: OkHttpClient,
     private val extraHeaders: Map<String, String> = emptyMap(),
@@ -82,6 +152,7 @@ class TricklenetOkHttpDataSource(
     /** false = Normal preset: uncapped/open-ended direct fetch (large continuous ranges) instead of 256 KB windows. */
     private val useWindowCap: Boolean = true,
 ) : DataSource {
+    private val tls12Client: OkHttpClient by lazy { TricklenetNet.tls12Sibling(client) }
     private var call: Call? = null
     private var response: Response? = null
     private var source: BufferedSource? = null
@@ -99,6 +170,7 @@ class TricklenetOkHttpDataSource(
         var lastCode = -1
         var lastHost = runCatching { dataSpec.uri.host }.getOrNull() ?: "?"
         var refreshes = 0
+        var transientRetries = 0
         val tried = mutableSetOf<String>()
         val badHosts = mutableSetOf<String>()
         var attempts = 0
@@ -125,16 +197,23 @@ class TricklenetOkHttpDataSource(
                 }
             }
             val rangeHdr = if (end >= 0) "bytes=${dataSpec.position}-$end" else "bytes=${dataSpec.position}-"
-            TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${runCatching { Uri.parse(currentUrl).host }.getOrNull() ?: "?"} range=$rangeHdr")
+            val reqHost = runCatching { Uri.parse(currentUrl).host }.getOrNull()
+            TvLog.add("PLAYER", "open pos=${dataSpec.position} len=${dataSpec.length} host=${reqHost ?: "?"} range=$rangeHdr")
 
             val rb = Request.Builder().url(currentUrl)
-            rb.header("User-Agent", STREAM_USER_AGENT)
+            val isYt = TricklenetNet.isYouTubeHost(reqHost)
+            rb.header("User-Agent", if (isYt) STREAM_USER_AGENT else "TricklenetWorldTV/1.0 (Android)")
             rb.header("Accept-Encoding", "identity")
-            extraHeaders.forEach { (k, v) -> rb.header(k, v) }
+            extraHeaders.forEach { (k, v) ->
+                if (isYt || (!k.equals("Referer", true) && !k.equals("User-Agent", true))) {
+                    rb.header(k, v)
+                }
+            }
             dataSpec.httpRequestHeaders.forEach { (k, v) -> rb.header(k, v) }
             rb.header("Range", rangeHdr)
 
-            val newCall = client.newCall(rb.build())
+            val activeClient = if (TricklenetNet.preferTls12) tls12Client else client
+            val newCall = activeClient.newCall(rb.build())
             call = newCall
             var resp: Response? = null
             try {
@@ -220,10 +299,20 @@ class TricklenetOkHttpDataSource(
                 try { resp?.close() } catch (_: Exception) {}
                 lastCode = if (lastCode > 0) lastCode else -1
                 TvLog.add("PLAYER", "open exception ${e.javaClass.simpleName}: ${e.message?.take(80)}")
+                if (activeClient !== tls12Client && (TricklenetNet.isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+                    TricklenetNet.preferTls12 = true
+                    TvLog.add("PLAYER", "TLS fallback -> TLS 1.2")
+                    continue
+                }
+                if (TricklenetNet.isTransientNetworkError(e) && transientRetries < 2) {
+                    transientRetries++
+                    try { Thread.sleep(350L * transientRetries) } catch (_: InterruptedException) {}
+                    continue
+                }
                 break
             }
         }
-        throw java.io.IOException("HTTP $lastCode while opening stream (host=$lastHost)")
+        throw HttpStatusException(lastCode, lastHost)
     }
 
     private fun skipFully(source: BufferedSource, count: Long) {
@@ -771,9 +860,10 @@ class VideoRepository(private val context: Context) {
     /** Visitor data required by browser-like clients (VISIONOS / TV_SAMSUNG). */
     private fun ensureVisitorData() {
         cachedVisitorData = try {
-            probeClient.newCall(Request.Builder().url("https://www.youtube.com/")
-                .header("User-Agent", WEB_USER_AGENT).get().build()).execute().use { r ->
-                val body = r.body?.string() ?: return@use null
+            val req = Request.Builder().url("https://www.youtube.com/")
+                .header("User-Agent", WEB_USER_AGENT).get().build()
+            TricklenetNet.execute(probeClient, probeTls12Client, req, "RESOLVE") { r ->
+                val body = r.body?.string() ?: return@execute null
                 Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(body)?.groupValues?.getOrNull(1)
             }
         } catch (_: Exception) { null }
@@ -787,86 +877,157 @@ class VideoRepository(private val context: Context) {
 
     @Volatile private var cachedCandidates: Pair<String, List<CandidateUrls>>? = null
 
-    // Bounded third-party mirror lookup for 403 recovery (does not affect normal resolution).
-    @Volatile private var mirrorClientCache: OkHttpClient? = null
-    private fun mirrorClient(): OkHttpClient = mirrorClientCache ?: client.newBuilder()
-        .callTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build().also { mirrorClientCache = it }
+    /** Shared Piped JSON -> StreamInfo parser (preserves videoOnly vs muxed + adaptive tracks). */
+    private fun parsePipedStreams(base: String, o: JSONObject): StreamInfo? {
+        val vids = mutableListOf<MediaVariant>()
+        val progs = mutableListOf<MediaVariant>()
+        val auds = mutableListOf<MediaVariant>()
+        val va = o.optJSONArray("videoStreams") ?: JSONArray()
+        for (i in 0 until va.length()) {
+            val v = va.optJSONObject(i) ?: continue
+            val u = v.optString("url").ifBlank { null } ?: continue
+            val mv = MediaVariant(u, v.optInt("height", 144), v.optInt("bitrate", 200000), v.optString("mimeType", ""))
+            if (v.optBoolean("videoOnly", false)) vids += mv else progs += mv
+        }
+        val aa = o.optJSONArray("audioStreams") ?: JSONArray()
+        for (i in 0 until aa.length()) {
+            val a = aa.optJSONObject(i) ?: continue
+            val u = a.optString("url").ifBlank { null } ?: continue
+            auds += MediaVariant(u, 0, a.optInt("bitrate", 64000), a.optString("mimeType", ""))
+        }
+        val hls = o.optString("hls").ifBlank { null }
+        val captions = mutableListOf<CaptionTrack>()
+        val subs = o.optJSONArray("subtitles") ?: JSONArray()
+        for (i in 0 until subs.length()) {
+            val s = subs.optJSONObject(i) ?: continue
+            val u = s.optString("url")
+            if (u.isNotBlank()) captions.add(CaptionTrack(s.optString("code"), s.optString("name", s.optString("code")), u))
+        }
+        val bestProg = progs.minByOrNull { it.bitrate + it.height * 1000 }
+        val allVideo = (vids + progs).sortedBy { it.bitrate }
+        val progUrl = bestProg?.url ?: hls
+        val isMuxed = bestProg != null || (hls != null && vids.isEmpty())
+        if (progUrl == null && allVideo.isEmpty() && auds.isEmpty()) return null
+        val pubText = o.optString("uploadDate", "").ifBlank { o.optString("publishedText", "") }
+        val pubTs = o.optLong("uploadDateTimestamp", 0L).let { if (it > 0L) it * 1000L else VideoAge.parseToMillis(pubText) }
+        return StreamInfo(
+            videoUrl = progUrl,
+            audioUrl = auds.minByOrNull { it.bitrate }?.url,
+            title = o.optString("title", "Video"),
+            description = o.optString("description", ""),
+            captions = captions,
+            videoMuxed = isMuxed,
+            adaptiveVideo = allVideo,
+            adaptiveAudio = auds.sortedBy { it.bitrate },
+            progressiveHeight = bestProg?.height ?: 0,
+            progressiveBitrate = bestProg?.bitrate ?: 0,
+            published = pubText,
+            publishedAt = pubTs,
+            uploader = o.optString("uploader", ""),
+            views = formatViews(o.optLong("views", -1L)),
+            duration = formatDur(o.optInt("duration", -1)),
+        )
+    }
+
+    /** Shared Invidious JSON -> StreamInfo parser. */
+    private fun parseInvidiousStreams(base: String, o: JSONObject): StreamInfo? {
+        val progs = mutableListOf<MediaVariant>()
+        val vids = mutableListOf<MediaVariant>()
+        val auds = mutableListOf<MediaVariant>()
+        val fs = o.optJSONArray("formatStreams") ?: JSONArray()
+        for (i in 0 until fs.length()) {
+            val v = fs.optJSONObject(i) ?: continue
+            val u = v.optString("url").ifBlank { null } ?: continue
+            val q = v.optString("qualityLabel", v.optString("quality", ""))
+            val h = v.optInt("height", 0).takeIf { it > 0 } ?: Regex("\\d+").find(q)?.value?.toIntOrNull() ?: 144
+            progs += MediaVariant(u, h, v.optString("bitrate").toIntOrNull() ?: 200000, v.optString("type", ""))
+        }
+        val aa = o.optJSONArray("adaptiveFormats") ?: JSONArray()
+        for (i in 0 until aa.length()) {
+            val a = aa.optJSONObject(i) ?: continue
+            val type = a.optString("type", "")
+            val u = a.optString("url").ifBlank { null } ?: continue
+            val br = a.optString("bitrate").toIntOrNull() ?: 64000
+            when {
+                type.startsWith("audio/") -> auds += MediaVariant(u, 0, br, type)
+                type.startsWith("video/") -> {
+                    val q = a.optString("qualityLabel", a.optString("quality", ""))
+                    val h = a.optInt("height", 0).takeIf { it > 0 } ?: Regex("\\d+").find(q)?.value?.toIntOrNull() ?: 144
+                    vids += MediaVariant(u, h, br, type)
+                }
+            }
+        }
+        val hls = o.optString("hlsUrl").ifBlank { null }
+        val captions = mutableListOf<CaptionTrack>()
+        val caps = o.optJSONArray("captions") ?: JSONArray()
+        for (i in 0 until caps.length()) {
+            val c = caps.optJSONObject(i) ?: continue
+            val code = c.optString("language_code", c.optString("languageCode", ""))
+            val url = c.optString("url").let { if (it.startsWith("/")) "$base$it" else it }
+            if (url.isNotBlank()) captions.add(CaptionTrack(code, c.optString("label", code), url))
+        }
+        val bestProg = progs.minByOrNull { it.height }
+        val progUrl = bestProg?.url ?: hls
+        val isMuxed = bestProg != null || hls != null
+        val allVideo = (vids + progs).sortedBy { it.bitrate }
+        if (progUrl == null && allVideo.isEmpty() && auds.isEmpty()) return null
+        val pubSec = o.optLong("published", 0L)
+        val pubText = o.optString("publishedText", "")
+        return StreamInfo(
+            videoUrl = progUrl,
+            audioUrl = auds.minByOrNull { it.bitrate }?.url,
+            title = o.optString("title", "Video"),
+            description = o.optString("description", ""),
+            captions = captions,
+            videoMuxed = isMuxed,
+            adaptiveVideo = allVideo,
+            adaptiveAudio = auds.sortedBy { it.bitrate },
+            progressiveHeight = bestProg?.height ?: 0,
+            progressiveBitrate = bestProg?.bitrate ?: 0,
+            published = pubText,
+            publishedAt = if (pubSec > 0L) pubSec * 1000L else VideoAge.parseToMillis(pubText),
+            uploader = o.optString("author", ""),
+            views = formatViews(o.optLong("viewCount", -1L)),
+            duration = formatDur(o.optInt("lengthSeconds", -1)),
+        )
+    }
 
     /** Bounded third-party mirror lookup for 403 recovery (does not affect normal resolution). */
     private fun fetchMirrorStreams(videoId: String): StreamInfo? {
-        val fast = mirrorClient()
-        for (base in pipedInstances.take(3)) {
+        for (base in orderedMirrors(pipedInstances, lastWorkingPiped).take(3)) {
+            val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val req = Request.Builder().url("$base/streams/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
-                fast.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val o = JSONObject(resp.body?.string() ?: return@use)
-                    val vids = mutableListOf<MediaVariant>()
-                    val auds = mutableListOf<MediaVariant>()
-                    val va = o.optJSONArray("videoStreams") ?: JSONArray()
-                    for (i in 0 until va.length()) {
-                        val v = va.optJSONObject(i) ?: continue
-                        val u = v.optString("url").ifBlank { null } ?: continue
-                        vids += MediaVariant(u, v.optInt("height", 144), v.optInt("bitrate", 200000), v.optString("mimeType", ""))
-                    }
-                    val aa = o.optJSONArray("audioStreams") ?: JSONArray()
-                    for (i in 0 until aa.length()) {
-                        val a = aa.optJSONObject(i) ?: continue
-                        val u = a.optString("url").ifBlank { null } ?: continue
-                        auds += MediaVariant(u, 0, a.optInt("bitrate", 64000), a.optString("mimeType", ""))
-                    }
-                    if (vids.isNotEmpty() || auds.isNotEmpty()) {
-                        TvLog.add("PLAYER", "403 recovery mirror OK: ${base.removePrefix("https://")}")
-                        return StreamInfo(
-                            videoUrl = vids.firstOrNull { !it.mime.contains("video_only") }?.url ?: vids.firstOrNull()?.url,
-                            audioUrl = auds.minByOrNull { it.bitrate }?.url,
-                            title = o.optString("title", "Video"),
-                            videoMuxed = vids.any { it.mime.contains("video/mp4") && it.mime.contains("audio/") },
-                            adaptiveVideo = vids.sortedBy { it.bitrate },
-                            adaptiveAudio = auds.sortedBy { it.bitrate },
-                        )
-                    }
+                val info = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "PLAYER") { resp ->
+                    if (!resp.isSuccessful) return@execute null
+                    val o = JSONObject(resp.body?.string() ?: return@execute null)
+                    parsePipedStreams(base, o)
+                }
+                if (info != null) {
+                    lastWorkingPiped = base
+                    TvLog.add("PLAYER", "403 recovery mirror OK: $host")
+                    return info
                 }
             } catch (e: Exception) {
-                TvLog.add("PLAYER", "mirror ${base.removePrefix("https://")}: ${e.javaClass.simpleName}")
+                TvLog.add("PLAYER", "mirror $host: ${e.javaClass.simpleName}")
             }
         }
-        for (base in invidiousInstances.take(3)) {
+        for (base in orderedMirrors(invidiousInstances, lastWorkingInvidious).take(3)) {
+            val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val req = Request.Builder().url("$base/api/v1/videos/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
-                fast.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val o = JSONObject(resp.body?.string() ?: return@use)
-                    val vids = mutableListOf<MediaVariant>()
-                    val auds = mutableListOf<MediaVariant>()
-                    val fs = o.optJSONArray("formatStreams") ?: JSONArray()
-                    for (i in 0 until fs.length()) {
-                        val v = fs.optJSONObject(i) ?: continue
-                        val u = v.optString("url").ifBlank { null } ?: continue
-                        vids += MediaVariant(u, v.optInt("height", 144), v.optString("bitrate").toIntOrNull() ?: 200000, v.optString("type", ""))
-                    }
-                    val aa = o.optJSONArray("adaptiveFormats") ?: JSONArray()
-                    for (i in 0 until aa.length()) {
-                        val a = aa.optJSONObject(i) ?: continue
-                        val type = a.optString("type", "")
-                        if (!type.startsWith("audio/")) continue
-                        val u = a.optString("url").ifBlank { null } ?: continue
-                        auds += MediaVariant(u, 0, a.optString("bitrate").toIntOrNull() ?: 64000, type)
-                    }
-                    if (vids.isNotEmpty() || auds.isNotEmpty()) {
-                        TvLog.add("PLAYER", "403 recovery mirror OK: ${base.removePrefix("https://")}")
-                        return StreamInfo(
-                            videoUrl = vids.minByOrNull { it.height }?.url,
-                            audioUrl = auds.minByOrNull { it.bitrate }?.url,
-                            title = o.optString("title", "Video"),
-                            videoMuxed = vids.any { it.mime.contains("audio/") },
-                            adaptiveVideo = vids.sortedBy { it.bitrate },
-                            adaptiveAudio = auds.sortedBy { it.bitrate },
-                        )
-                    }
+                val info = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "PLAYER") { resp ->
+                    if (!resp.isSuccessful) return@execute null
+                    val o = JSONObject(resp.body?.string() ?: return@execute null)
+                    parseInvidiousStreams(base, o)
+                }
+                if (info != null) {
+                    lastWorkingInvidious = base
+                    TvLog.add("PLAYER", "403 recovery mirror OK: $host")
+                    return info
                 }
             } catch (e: Exception) {
-                TvLog.add("PLAYER", "mirror ${base.removePrefix("https://")}: ${e.javaClass.simpleName}")
+                TvLog.add("PLAYER", "mirror $host: ${e.javaClass.simpleName}")
             }
         }
         return null
@@ -897,71 +1058,92 @@ class VideoRepository(private val context: Context) {
         return list
     }
 
-    /** Manual-redirect 1 KB range probe; returns the final URL that returned 2xx. */
-    private fun probeRange(url: String, rangeHdr: String, tag: String): String? {
+    private sealed class RangeOutcome {
+        data class Ok(val finalUrl: String) : RangeOutcome()
+        data class Blocked(val code: Int) : RangeOutcome()
+        data class NetError(val msg: String) : RangeOutcome()
+    }
+
+    /** Manual-redirect 1 KB range probe; distinguishes HTTP 403/410 blocks from slow-link timeouts. */
+    private fun probeRangeOutcome(url: String, rangeHdr: String, tag: String): RangeOutcome {
         var cur = url
         val seen = mutableSetOf<String>()
         for (hop in 0..4) {
-            if (!seen.add(cur)) return null
+            if (!seen.add(cur)) return RangeOutcome.NetError("redirect loop")
+            val host = runCatching { Uri.parse(cur).host }.getOrNull()
             val req = Request.Builder().url(cur)
-                .header("User-Agent", STREAM_USER_AGENT)
-                .header("Referer", "https://www.youtube.com/")
+                .header("User-Agent", if (TricklenetNet.isYouTubeHost(host)) STREAM_USER_AGENT else "TricklenetWorldTV/1.0 (Android)")
+                .apply { if (TricklenetNet.isYouTubeHost(host)) header("Referer", "https://www.youtube.com/") }
                 .header("Accept-Encoding", "identity")
                 .header("Range", rangeHdr)
                 .get().build()
             try {
-                probeClient.newCall(req).execute().use { resp ->
+                val res = TricklenetNet.execute(probeClient, probeTls12Client, req, "PROBE") { resp ->
                     if (resp.isSuccessful) {
                         val final = resp.request.url.toString()
                         if (hop > 0) TvLog.add("PLAYER", "$tag ok http=${resp.code} after $hop redirect(s) host=${resp.request.url.host}")
-                        return final
+                        return@execute RangeOutcome.Ok(final)
                     }
                     if (resp.code in 300..399) {
                         val loc = resp.header("Location") ?: run {
                             TvLog.add("PLAYER", "$tag redirect ${resp.code} with no usable Location")
-                            return null
+                            return@execute RangeOutcome.Blocked(resp.code)
                         }
-                        val next = resolveLocationUrl(cur, loc) ?: return null
+                        val next = resolveLocationUrl(cur, loc) ?: return@execute RangeOutcome.Blocked(resp.code)
                         TvLog.add("PLAYER", "$tag redirect ${resp.code} -> host=${runCatching { Uri.parse(next).host }.getOrNull()}")
                         cur = next
-                        continue
+                        return@execute null
                     }
                     TvLog.add("PLAYER", "$tag http=${resp.code} host=${resp.request.url.host} range=$rangeHdr")
-                    badHostsForPlayback += resp.request.url.host
-                    return null
+                    if (resp.code == 403 || resp.code == 410) {
+                        badHostsForPlayback += resp.request.url.host
+                        RangeOutcome.Blocked(resp.code)
+                    } else {
+                        RangeOutcome.NetError("HTTP ${resp.code}")
+                    }
                 }
+                if (res != null) return res
             } catch (e: Exception) {
-                TvLog.add("PLAYER", "$tag ${e.javaClass.simpleName}: ${e.message?.take(60)}")
-                return null
+                val msg = "${e.javaClass.simpleName}: ${e.message?.take(60)}"
+                TvLog.add("PLAYER", "$tag $msg")
+                return RangeOutcome.NetError(msg)
             }
         }
-        return null
+        return RangeOutcome.NetError("too many redirects")
     }
 
-    /**
-     * Verifies the head AND a mid-file 1 KB range (following googlevideo 302s manually).
-     * PO-token-gated ANDROID URLs pass a head probe but 403 on mid-file ranges, which kills
-     * playback a few seconds in; checking both before starting ExoPlayer catches that early.
-     */
-    private fun probePlayableUrl(url: String): String? {
-        val final = probeRange(url, "bytes=0-1023", "PROBE") ?: return null
+    private fun probePlayableOutcome(url: String, checkMid: Boolean = true): RangeOutcome {
+        val head = probeRangeOutcome(url, "bytes=0-1023", "PROBE")
+        if (head !is RangeOutcome.Ok) return head
+        if (!checkMid) return head
+        val final = head.finalUrl
         val clen = Regex("(?<=[?&])clen=(\\d+)").find(final)
             ?.groupValues?.getOrNull(1)?.toLongOrNull()
             ?: Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
         if (clen != null && clen > 16_384L) {
             val mid = clen / 2L
-            if (probeRange(final, "bytes=$mid-${mid + 1023}", "PROBE-mid") == null) {
-                TvLog.add("PLAYER", "PROBE: mid-file range rejected, URL cannot sustain playback")
-                return null
+            when (val midOut = probeRangeOutcome(final, "bytes=$mid-${mid + 1023}", "PROBE-mid")) {
+                is RangeOutcome.Blocked -> {
+                    TvLog.add("PLAYER", "PROBE: mid-file range rejected (${midOut.code}), URL cannot sustain playback")
+                    return midOut
+                }
+                is RangeOutcome.NetError -> {
+                    // Slow link timed out on mid probe; keep the verified head URL instead of discarding it.
+                    TvLog.add("PLAYER", "PROBE-mid skipped on slow link: ${midOut.msg}")
+                }
+                is RangeOutcome.Ok -> Unit
             }
         }
-        return final
+        return head
     }
 
+    private fun probePlayableUrl(url: String, checkMid: Boolean = true): String? =
+        (probePlayableOutcome(url, checkMid) as? RangeOutcome.Ok)?.finalUrl
+
     /**
-     * Verifies direct googlevideo URLs before playback starts. If the signed URLs 403 on this
-     * device's egress IP, switch immediately to a verified fresh source (multi-client innertube
-     * or mirror) so ExoPlayer never starts on a known-broken URL.
+     * Verifies direct googlevideo URLs before playback starts. Only switches sources when
+     * the edge explicitly rejects with HTTP 403/410; on slow-link timeouts, lets ExoPlayer's
+     * uncapped-timeout mediaClient stream directly with inline 403 recovery.
      */
     fun verifyPlayableForStart(
         videoId: String?,
@@ -974,10 +1156,22 @@ class VideoRepository(private val context: Context) {
         val a = playable.audioUrl
         val isGoogle = { u: String -> runCatching { Uri.parse(u).host }.getOrNull().orEmpty().contains("googlevideo") }
         if (listOfNotNull(v, a).none(isGoogle)) return playable
-        val nv = v?.let { if (isGoogle(it)) probePlayableUrl(it) else it }
-        if (v != null && nv == null) return retryFreshForCurrent()
-        val na = a?.let { if (isGoogle(it)) probePlayableUrl(it) else it }
-        if (a != null && na == null) return retryFreshForCurrent()
+        var nv = v
+        if (v != null && isGoogle(v)) {
+            when (val out = probePlayableOutcome(v, checkMid = false)) {
+                is RangeOutcome.Ok -> nv = out.finalUrl
+                is RangeOutcome.Blocked -> return retryFreshForCurrent()
+                is RangeOutcome.NetError -> TvLog.add("PLAYER", "head probe slow/err (${out.msg}), streaming directly")
+            }
+        }
+        var na = a
+        if (a != null && isGoogle(a)) {
+            when (val out = probePlayableOutcome(a, checkMid = false)) {
+                is RangeOutcome.Ok -> na = out.finalUrl
+                is RangeOutcome.Blocked -> return retryFreshForCurrent()
+                is RangeOutcome.NetError -> TvLog.add("PLAYER", "audio probe slow/err (${out.msg}), streaming directly")
+            }
+        }
         val updated = playable.copy(videoUrl = nv, audioUrl = na)
         currentPlayable = updated
         freshPlayableForId = videoId to updated
@@ -1103,11 +1297,21 @@ class VideoRepository(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .callTimeout(50, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private val clientTls12: OkHttpClient by lazy { TricklenetNet.tls12Sibling(client) }
+
+    // Fast bounded client for Piped/Invidious mirrors so dead/stalled instances don't hang Search.
+    private val mirrorSearchClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .build()
+    private val mirrorSearchTls12Client: OkHttpClient by lazy { TricklenetNet.tls12Sibling(mirrorSearchClient) }
 
     // Media playback client: pinned IPv4, NO automatic redirect following (we handle redirects
     // manually in the DataSource so a redirect to a bad/blocked edge doesn't become a silent 403).
@@ -1115,48 +1319,62 @@ class VideoRepository(private val context: Context) {
     val mediaClient: OkHttpClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    // Short-lived client for verifying candidate URLs before playback (fail fast on 2G).
+    // Short-lived client for verifying candidate URLs before playback (tolerant enough for 2G TLS).
     private val probeClient: OkHttpClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(22, TimeUnit.SECONDS)
         .build()
+    private val probeTls12Client: OkHttpClient by lazy { TricklenetNet.tls12Sibling(probeClient) }
 
     // YouTube's own player/search API - avoids unreliable public Piped/Invidious mirrors.
     private val innerTubeKey = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
     private val innerTubeClientVersion = "20.10.38"
     @Volatile private var resolveLogText = ""
+    @Volatile private var searchLogText = ""
     fun resolveDiagnostics(): String = resolveLogText.take(400)
+    fun searchDiagnostics(): String = searchLogText.take(400)
     private fun logResolve(msg: String) {
         resolveLogText = (resolveLogText + " • " + msg).take(600)
         TvLog.add("RESOLVE", msg)
     }
+    private fun logSearch(msg: String) {
+        searchLogText = if (searchLogText.isBlank()) msg else "$searchLogText • $msg".take(600)
+        TvLog.add("SEARCH", msg)
+    }
 
-    // Public Piped/Invidious instances (fallback chain). Order matters; dead instances are skipped.
+    // Public Piped/Invidious instances (fallback chain). Remember the last working mirror
+    // so slow networks never waste time re-probing failing hosts on every query.
     private val pipedInstances = listOf(
         "https://api.piped.private.coffee",
         "https://pipedapi.kavin.rocks",
-        "https://pipedapi.darkness.services",
-        "https://pipedapi.in.projectsegfau.lt",
         "https://pipedapi.adminforge.de",
-        "https://pipedapi.drgns.space",
         "https://pipedapi.reallyaweso.me",
-        "https://api.piped.yt",
     )
     private val invidiousInstances = listOf(
-        "https://invidious.nerdvpn.de",
         "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
         "https://yewtu.be",
-        "https://invidious.fdn.fr",
-        "https://invidious.privacyredirect.com",
-        "https://vid.puffyan.us",
         "https://invidious.io.lol",
+    )
+    @Volatile private var lastWorkingPiped: String? = null
+    @Volatile private var lastWorkingInvidious: String? = null
+    @Volatile private var preferFastSearchMirror: Boolean = false
+
+    private fun orderedMirrors(all: List<String>, preferred: String?): List<String> =
+        if (preferred != null && preferred in all) listOf(preferred) + all.filter { it != preferred } else all
+
+    private val searchCache = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, Pair<Long, List<VideoItem>>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<VideoItem>>>): Boolean = size > 12
+        }
     )
 
     // --- Settings keys ---
@@ -1365,58 +1583,62 @@ class VideoRepository(private val context: Context) {
             Regex("youtu\\.be/([a-zA-Z0-9_-]{11})"),
             Regex("/shorts/([a-zA-Z0-9_-]{11})"),
             Regex("/embed/([a-zA-Z0-9_-]{11})"),
+            Regex("/live/([a-zA-Z0-9_-]{11})"),
         )
         for (p in patterns) p.find(t)?.groupValues?.getOrNull(1)?.let { return it }
         return null
     }
 
-    suspend fun search(query: String, mode: SearchMode, age: AgeFilter = AgeFilter.ANY): List<VideoItem> = withContext(Dispatchers.IO) {
-        val q = query.trim()
-        if (q.isBlank()) return@withContext emptyList()
-        if (mode == SearchMode.URL) {
-            val id = extractVideoId(q)
-            if (id != null) {
-                val info = fetchStreams(id)
-                return@withContext listOf(
-                    VideoItem(id, info?.title ?: "Video $id", info?.uploader ?: "", info?.duration ?: "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id",
-                        views = info?.views ?: "", published = info?.published ?: "", publishedAt = info?.publishedAt ?: 0L)
-                )
-            }
-            // non-youtube direct URL: return as a direct playable item
-            if (q.startsWith("http://") || q.startsWith("https://")) {
-                return@withContext listOf(VideoItem("direct", q.substringAfterLast('/').ifBlank { "Direct video" }, "Direct URL", "", null, q))
-            }
+    /** Ultra-light (~850 byte) YouTube oEmbed lookup so URL search doesn't block on stream resolution. */
+    private fun fetchOembedItem(id: String): VideoItem? = try {
+        val req = Request.Builder()
+            .url("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$id&format=json")
+            .header("User-Agent", "TricklenetWorldTV/1.0")
+            .build()
+        TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "SEARCH") { resp ->
+            if (!resp.isSuccessful) return@execute null
+            val o = JSONObject(resp.body?.string() ?: return@execute null)
+            VideoItem(
+                id = id,
+                title = o.optString("title", "Video $id").ifBlank { "Video $id" },
+                uploader = o.optString("author_name", ""),
+                duration = "",
+                thumbnailUrl = o.optString("thumbnail_url", "https://i.ytimg.com/vi/$id/hqdefault.jpg"),
+                url = "/watch?v=$id",
+            )
         }
+    } catch (_: Exception) { null }
 
-        val searchQuery = when (mode) {
-            SearchMode.CHANNEL -> "$q channel"
-            else -> q
-        }
-
-        // YouTube's own search first: supports the upload-date filter and returns "publishedTimeText".
-        val directResults = searchDirect(q, age)
-        if (directResults.isNotEmpty()) return@withContext directResults
-
-        // Try Piped instances
-        for (base in pipedInstances) {
+    private fun searchPiped(searchQuery: String, age: AgeFilter): List<VideoItem> {
+        for (base in orderedMirrors(pipedInstances, lastWorkingPiped)) {
+            val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val url = "$base/search?q=${URLEncoder.encode(searchQuery, "UTF-8")}&filter=videos"
                 val req = Request.Builder().url(url).header("User-Agent", "TricklenetWorldTV/1.0").build()
-                mediaClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body?.string() ?: return@use
+                val out = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "SEARCH") { resp ->
+                    if (!resp.isSuccessful) {
+                        logSearch("Piped $host: HTTP ${resp.code}")
+                        return@execute null
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    if (!body.trimStart().startsWith("{")) {
+                        logSearch("Piped $host: non-JSON (${body.take(40)})")
+                        return@execute null
+                    }
                     val root = JSONObject(body)
                     val items = root.optJSONArray("items") ?: JSONArray()
-                    val out = mutableListOf<VideoItem>()
+                    val parsed = mutableListOf<VideoItem>()
                     for (i in 0 until items.length()) {
                         val o = items.optJSONObject(i) ?: continue
                         if (o.optString("type", "stream") != "stream") continue
-                        val videoUrl = o.optString("url") // /watch?v=...
+                        val videoUrl = o.optString("url")
                         val id = extractVideoId("https://youtube.com$videoUrl") ?: videoUrl.substringAfter("v=").substringBefore("&")
+                        if (id.isBlank()) continue
                         val thumb = o.optString("thumbnail").ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
                         val durSec = o.optInt("duration", -1)
                         val uploadedText = o.optString("uploaded", "").ifBlank { o.optString("uploadedDate", "") }
-                        out.add(
+                        val pubMs = VideoAge.parseToMillis(uploadedText)
+                        parsed.add(
                             VideoItem(
                                 id = id,
                                 title = o.optString("title", "Untitled"),
@@ -1426,32 +1648,50 @@ class VideoRepository(private val context: Context) {
                                 url = if (videoUrl.startsWith("/")) videoUrl else "/watch?v=$id",
                                 views = formatViews(o.optLong("views", -1)),
                                 published = uploadedText,
-                                publishedAt = VideoAge.parseToMillis(uploadedText),
+                                publishedAt = pubMs,
                             )
                         )
-                        if (out.size >= 25) break
+                        if (parsed.size >= 25) break
                     }
-                    if (out.isNotEmpty()) return@withContext out
+                    parsed
                 }
-            } catch (_: Exception) { /* try next */ }
+                if (!out.isNullOrEmpty()) {
+                    lastWorkingPiped = base
+                    logSearch("Piped $host OK (${out.size})")
+                    return filterByAgeIfKnown(out, age)
+                }
+            } catch (e: Exception) {
+                logSearch("Piped $host: ${e.javaClass.simpleName} ${e.message?.take(40).orEmpty()}")
+            }
         }
+        return emptyList()
+    }
 
-        // Fallback: Invidious
-        for (base in invidiousInstances) {
+    private fun searchInvidious(searchQuery: String, age: AgeFilter): List<VideoItem> {
+        for (base in orderedMirrors(invidiousInstances, lastWorkingInvidious)) {
+            val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val url = "$base/api/v1/search?q=${URLEncoder.encode(searchQuery, "UTF-8")}&type=video"
                 val req = Request.Builder().url(url).header("User-Agent", "TricklenetWorldTV/1.0").build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val arr = JSONArray(resp.body?.string() ?: return@use)
-                    val out = mutableListOf<VideoItem>()
+                val out = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "SEARCH") { resp ->
+                    if (!resp.isSuccessful) {
+                        logSearch("Invidious $host: HTTP ${resp.code}")
+                        return@execute null
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    if (!body.trimStart().startsWith("[")) {
+                        logSearch("Invidious $host: non-JSON")
+                        return@execute null
+                    }
+                    val arr = JSONArray(body)
+                    val parsed = mutableListOf<VideoItem>()
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val id = o.optString("videoId")
                         if (id.isBlank()) continue
                         val pubSec = o.optLong("published", 0L)
                         val pubText = o.optString("publishedText", "")
-                        out.add(
+                        parsed.add(
                             VideoItem(
                                 id = id,
                                 title = o.optString("title", "Untitled"),
@@ -1464,15 +1704,95 @@ class VideoRepository(private val context: Context) {
                                 publishedAt = if (pubSec > 0) pubSec * 1000L else VideoAge.parseToMillis(pubText),
                             )
                         )
-                        if (out.size >= 25) break
+                        if (parsed.size >= 25) break
                     }
-                    if (out.isNotEmpty()) return@withContext out
+                    parsed
                 }
-            } catch (_: Exception) { /* try next */ }
+                if (!out.isNullOrEmpty()) {
+                    lastWorkingInvidious = base
+                    logSearch("Invidious $host OK (${out.size})")
+                    return filterByAgeIfKnown(out, age)
+                }
+            } catch (e: Exception) {
+                logSearch("Invidious $host: ${e.javaClass.simpleName} ${e.message?.take(40).orEmpty()}")
+            }
         }
-        val fallbackResults = searchDirect(q, age)
-        if (fallbackResults.isNotEmpty()) return@withContext fallbackResults
-        emptyList()
+        return emptyList()
+    }
+
+    private fun filterByAgeIfKnown(list: List<VideoItem>, age: AgeFilter): List<VideoItem> {
+        if (age == AgeFilter.ANY) return list
+        val maxAgeMs = when (age) {
+            AgeFilter.HOUR -> 3_600_000L
+            AgeFilter.TODAY -> 86_400_000L
+            AgeFilter.WEEK -> 7 * 86_400_000L
+            AgeFilter.MONTH -> 31 * 86_400_000L
+            AgeFilter.YEAR -> 366 * 86_400_000L
+            AgeFilter.ANY -> return list
+        }
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        val filtered = list.filter { it.publishedAt <= 0L || it.publishedAt >= cutoff }
+        return filtered.ifEmpty { list }
+    }
+
+    suspend fun search(query: String, mode: SearchMode, age: AgeFilter = AgeFilter.ANY): List<VideoItem> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isBlank()) return@withContext emptyList()
+        searchLogText = ""
+
+        // Direct URL / YouTube ID detection (even if the user left SearchMode on Name).
+        val maybeYtId = extractVideoId(q)
+        if (mode == SearchMode.URL || (maybeYtId != null && (q.contains("youtube", true) || q.contains("youtu.be", true) || q.length == 11))) {
+            if (maybeYtId != null) {
+                val item = fetchOembedItem(maybeYtId) ?: VideoItem(
+                    maybeYtId, "Video $maybeYtId", "", "",
+                    "https://i.ytimg.com/vi/$maybeYtId/hqdefault.jpg", "/watch?v=$maybeYtId"
+                )
+                return@withContext listOf(item)
+            }
+            if (q.startsWith("http://") || q.startsWith("https://")) {
+                return@withContext listOf(VideoItem("direct", q.substringAfterLast('/').ifBlank { "Direct video" }, "Direct URL", "", null, q))
+            }
+        }
+
+        val cacheKey = "${mode.name}|${age.name}|${q.lowercase()}"
+        searchCache[cacheKey]?.let { (at, cached) ->
+            if (System.currentTimeMillis() - at < 300_000L && cached.isNotEmpty()) {
+                logSearch("Cache hit (${cached.size})")
+                return@withContext cached
+            }
+        }
+
+        val searchQuery = when (mode) {
+            SearchMode.CHANNEL -> "$q channel"
+            else -> q
+        }
+
+        // On slow/2G links, YouTube's Innertube search response is >150-300 KB and often stalls,
+        // whereas Piped returns ~18 KB. Use Piped first when no upload-age filter is active and
+        // either a low-data preset is active or YouTube search previously stalled; otherwise try
+        // YouTube direct first (it enforces the upload-date filter natively).
+        val lowDataPreset = runCatching { currentProfile().preset != "Normal" }.getOrDefault(true)
+        val tryMirrorFirst = age == AgeFilter.ANY && (lowDataPreset || preferFastSearchMirror || lastWorkingPiped != null)
+
+        val found = (if (tryMirrorFirst) {
+            searchPiped(searchQuery, age).ifEmpty {
+                searchDirect(searchQuery, age).ifEmpty {
+                    searchInvidious(searchQuery, age)
+                }
+            }
+        } else {
+            searchDirect(searchQuery, age).ifEmpty {
+                searchPiped(searchQuery, age).ifEmpty {
+                    searchInvidious(searchQuery, age)
+                }
+            }
+        }).distinctBy { "${it.id}|${it.url}" }
+
+        if (found.isNotEmpty()) {
+            searchCache[cacheKey] = System.currentTimeMillis() to found
+        }
+        found
     }
 
     /** Search YouTube directly; used when public Piped/Invidious mirrors are unreachable. */
@@ -1497,9 +1817,12 @@ class VideoRepository(private val context: Context) {
                 .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext emptyList()
-                val o = JSONObject(resp.body?.string() ?: return@withContext emptyList())
+            TricklenetNet.execute(client, clientTls12, req, "SEARCH") { resp ->
+                if (!resp.isSuccessful) {
+                    logSearch("YouTube search HTTP ${resp.code}")
+                    return@execute emptyList()
+                }
+                val o = JSONObject(resp.body?.string() ?: return@execute emptyList())
                 val out = mutableListOf<VideoItem>()
                 val sections = o.optJSONObject("contents")
                     ?.optJSONObject("sectionListRenderer")
@@ -1509,52 +1832,58 @@ class VideoRepository(private val context: Context) {
                         ?.optJSONObject("itemSectionRenderer")
                         ?.optJSONArray("contents") ?: continue
                     for (i in 0 until items.length()) {
-                        val v = items.optJSONObject(i)?.optJSONObject("compactVideoRenderer")
-                            ?: items.optJSONObject(i)?.optJSONObject("videoRenderer") ?: continue
-                        val id = v.optString("videoId", "")
-                        if (id.isBlank()) continue
-                        val title = v.optJSONObject("title")?.optJSONArray("runs")
-                            ?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }
-                            ?.ifBlank { v.optJSONObject("title")?.optString("simpleText", "Video") ?: "Video" }
-                            ?: "Video"
-                        val uploader = v.optJSONObject("longBylineText")?.optJSONArray("runs")
-                            ?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }
-                            ?: v.optJSONObject("ownerText")?.optJSONArray("runs")
-                                ?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }
-                                ?: ""
-                        val dur = runsOrSimple(v.optJSONObject("lengthText"))
-                            .ifBlank { runsOrSimple(v.optJSONObject("lengthSeconds")) }
-                        val views = runsOrSimple(v.optJSONObject("viewCountText"))
-                        val pt = v.optJSONObject("publishedTimeText")
-                        val published = pt?.optString("simpleText", "")?.ifBlank { null }
-                            ?: pt?.optJSONArray("runs")?.let { runs -> (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text", "") ?: "" } }?.ifBlank { null }
-                            ?: v.optString("publishedTimeText", "")
-                        out.add(VideoItem(id, title, uploader ?: "", dur ?: "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id", views,
-                            published = published, publishedAt = VideoAge.parseToMillis(published)))
-                        if (out.size >= 25) return@withContext out
+                        val entry = items.optJSONObject(i) ?: continue
+                        val v = entry.optJSONObject("compactVideoRenderer")
+                            ?: entry.optJSONObject("videoRenderer")
+                        if (v != null) {
+                            val id = v.optString("videoId", "")
+                            if (id.isBlank()) continue
+                            val title = runsOrSimple(v.optJSONObject("title")).ifBlank { "Video" }
+                            val uploader = runsOrSimple(v.optJSONObject("longBylineText"))
+                                .ifBlank { runsOrSimple(v.optJSONObject("ownerText")) }
+                            val dur = runsOrSimple(v.optJSONObject("lengthText"))
+                                .ifBlank { runsOrSimple(v.optJSONObject("lengthSeconds")) }
+                            val views = runsOrSimple(v.optJSONObject("viewCountText"))
+                            val published = runsOrSimple(v.optJSONObject("publishedTimeText"))
+                            out.add(VideoItem(id, title, uploader, dur, "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id", views,
+                                published = published, publishedAt = VideoAge.parseToMillis(published)))
+                            if (out.size >= 25) return@execute out
+                        } else {
+                            // Newer Innertube lockupViewModel layout fallback.
+                            val lockup = entry.optJSONObject("lockupViewModel") ?: continue
+                            val id = lockup.optString("contentId", "")
+                            if (id.isBlank()) continue
+                            val md = lockup.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel")
+                            val title = md?.optJSONObject("title")?.optString("content", "Video")?.ifBlank { "Video" } ?: "Video"
+                            out.add(VideoItem(id, title, "", "", "https://i.ytimg.com/vi/$id/hqdefault.jpg", "/watch?v=$id"))
+                            if (out.size >= 25) return@execute out
+                        }
                     }
                 }
-                return@withContext out
+                if (out.isNotEmpty()) logSearch("YouTube search OK (${out.size})")
+                out
             }
-        } catch (_: Exception) {}
-        emptyList()
+        } catch (e: Exception) {
+            preferFastSearchMirror = true
+            logSearch("YouTube search: ${e.javaClass.simpleName} ${e.message?.take(40).orEmpty()}")
+            emptyList()
+        }
     }
 
     /** Resolve directly against YouTube's Innertube API (no third-party instances). */
     suspend fun fetchStreamsDirect(videoId: String): StreamInfo? = withContext(Dispatchers.IO) {
         // IOS_PRODUCER is the primary signed-stream source: no GVS PO token required, H.264/mp4a,
         // and its URLs accept arbitrary bounded/mid-file Range requests (~9 KB response).
+        // Skip blocking WEB upload-date lookup here so Play starts in one round-trip on 2G.
         var info = fetchInnertubeStreams(videoId, iosProducerProfile, log = true)
             ?: fetchInnertubeStreams(videoId, visionOsProfile, log = true)
             ?: return@withContext null
-        // Tiny WEB player call supplies publishDate / uploadDate (and visitor data for recovery).
-        val dateInfo = fetchUploadDateWeb(videoId)
         // IOS_PRODUCER returns no caption tracks; grab them from ANDROID only when captions are on.
         if (info.captions.isEmpty() && runCatching { currentProfile() }.getOrNull()?.captions?.enabled == true) {
             val capInfo = fetchInnertubeStreams(videoId, androidProfile, log = false)
             if (capInfo != null && capInfo.captions.isNotEmpty()) info = info.copy(captions = capInfo.captions)
         }
-        info.copy(published = dateInfo.first, publishedAt = dateInfo.second)
+        info
     }
 
     /**
@@ -1577,12 +1906,12 @@ class VideoRepository(private val context: Context) {
             .apply { profileHeaders(profile).forEach { (k, v) -> header(k, v) } }
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
-        client.newCall(req).execute().use { resp ->
+        TricklenetNet.execute(client, clientTls12, req, "RESOLVE") { resp ->
             if (!resp.isSuccessful) {
                 if (log) logResolve("YouTube direct HTTP ${resp.code}")
-                return@use null
+                return@execute null
             }
-            val o = JSONObject(resp.body?.string() ?: return@use null)
+            val o = JSONObject(resp.body?.string() ?: return@execute null)
             o.optJSONObject("responseContext")?.optString("visitorData", "")?.let { vd ->
                 if (vd.isNotBlank()) cachedVisitorData = vd
             }
@@ -1590,7 +1919,7 @@ class VideoRepository(private val context: Context) {
             val status = play?.optString("status", "") ?: ""
             if (status != "OK") {
                 if (log) logResolve("YouTube direct: $status ${play?.optString("reason", "")?.take(60).orEmpty()}")
-                return@use null
+                return@execute null
             }
             parseInnertubePlayer(o, profile.tag, log)
         }
@@ -1707,9 +2036,9 @@ class VideoRepository(private val context: Context) {
                 .header("Origin", "https://www.youtube.com")
                 .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return Pair("", 0L)
-                val o = JSONObject(resp.body?.string() ?: return Pair("", 0L))
+            TricklenetNet.execute(client, clientTls12, req, "RESOLVE") { resp ->
+                if (!resp.isSuccessful) return@execute Pair("", 0L)
+                val o = JSONObject(resp.body?.string() ?: return@execute Pair("", 0L))
                 o.optJSONObject("responseContext")?.optString("visitorData", "")?.let { vd ->
                     if (vd.isNotBlank()) cachedVisitorData = vd
                 }
@@ -1736,124 +2065,56 @@ class VideoRepository(private val context: Context) {
         logResolve("Direct YouTube resolver")
         fetchStreamsDirect(videoId)?.let { return@withContext it }
 
-        // Fallback 1: public Piped instances
-        for (base in pipedInstances) {
+        // Fallback 1: public Piped instances (uses shared adaptive/muxed parser)
+        for (base in orderedMirrors(pipedInstances, lastWorkingPiped)) {
             val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val req = Request.Builder().url("$base/streams/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
-                client.newCall(req).execute().use { resp ->
+                val parsed = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "RESOLVE") { resp ->
                     if (!resp.isSuccessful) {
                         logResolve("Piped $host: HTTP ${resp.code}")
-                        return@use
+                        return@execute null
                     }
-                    val o = JSONObject(resp.body?.string() ?: return@use)
-                    val title = o.optString("title", "Video")
-                    val desc = o.optString("description", "")
-                    val captions = mutableListOf<CaptionTrack>()
-                    val subs = o.optJSONArray("subtitles") ?: JSONArray()
-                    for (i in 0 until subs.length()) {
-                        val s = subs.optJSONObject(i) ?: continue
-                        captions.add(CaptionTrack(s.optString("code"), s.optString("name", s.optString("code")), s.optString("url")))
+                    val body = resp.body?.string().orEmpty()
+                    if (!body.trimStart().startsWith("{")) {
+                        logResolve("Piped $host: non-JSON")
+                        return@execute null
                     }
-                    val audioStreams = o.optJSONArray("audioStreams") ?: JSONArray()
-                    var audioUrl: String? = null
-                    var bestAudioScore = Int.MAX_VALUE
-                    for (i in 0 until audioStreams.length()) {
-                        val a = audioStreams.optJSONObject(i) ?: continue
-                        val u = a.optString("url").ifBlank { null } ?: continue
-                        val br = a.optInt("bitrate", 500000)
-                        val mime = a.optString("mimeType", "")
-                        val score = br + if (mime.contains("webm") || mime.contains("opus")) 0 else 100000
-                        if (score < bestAudioScore || audioUrl == null) { bestAudioScore = score; audioUrl = u }
-                    }
-                    val videoStreams = o.optJSONArray("videoStreams") ?: JSONArray()
-                    var chosenVideo: String? = null
-                    var chosenScore = Int.MAX_VALUE
-                    for (i in 0 until videoStreams.length()) {
-                        val v = videoStreams.optJSONObject(i) ?: continue
-                        val u = v.optString("url").ifBlank { null } ?: continue
-                        val h = v.optInt("height", 9999)
-                        val progressive = !v.optBoolean("videoOnly", false)
-                        val score = h + if (progressive) 0 else 100000
-                        if (score < chosenScore || chosenVideo == null) { chosenScore = score; chosenVideo = u }
-                    }
-                    if (chosenVideo == null) chosenVideo = o.optString("hls").ifBlank { null }
-                    if (chosenVideo != null || audioUrl != null) {
-                        logResolve("Piped OK: $host")
-                        return@withContext StreamInfo(chosenVideo, audioUrl, title, desc, captions)
-                    }
-                    logResolve("Piped $host: no streams")
+                    parsePipedStreams(base, JSONObject(body))
                 }
+                if (parsed != null) {
+                    lastWorkingPiped = base
+                    logResolve("Piped OK: $host")
+                    return@withContext parsed
+                }
+                logResolve("Piped $host: no streams")
             } catch (e: Exception) {
                 logResolve("Piped $host: ${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()}")
             }
         }
 
         // Fallback 2: public Invidious instances
-        for (base in invidiousInstances) {
+        for (base in orderedMirrors(invidiousInstances, lastWorkingInvidious)) {
             val host = base.removePrefix("https://").removePrefix("http://")
             try {
                 val urls = listOf("$base/api/v1/videos/$videoId?local=true", "$base/api/v1/videos/$videoId")
-                var obj: JSONObject? = null
                 for (u in urls) {
                     try {
                         val req = Request.Builder().url(u).header("User-Agent", "TricklenetWorldTV/1.0").build()
-                        client.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) { logResolve("Invidious $host: HTTP ${resp.code}"); return@use }
-                            val jo = JSONObject(resp.body?.string() ?: return@use)
-                            if (jo.has("title") || jo.has("formatStreams") || jo.has("adaptiveFormats")) obj = jo
+                        val parsed = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "RESOLVE") { resp ->
+                            if (!resp.isSuccessful) { logResolve("Invidious $host: HTTP ${resp.code}"); return@execute null }
+                            val body = resp.body?.string().orEmpty()
+                            if (!body.trimStart().startsWith("{")) return@execute null
+                            parseInvidiousStreams(base, JSONObject(body))
                         }
-                        if (obj != null) break
+                        if (parsed != null) {
+                            lastWorkingInvidious = base
+                            logResolve("Invidious OK: $host")
+                            return@withContext parsed
+                        }
                     } catch (e: Exception) {
                         logResolve("Invidious $host: ${e.javaClass.simpleName} ${e.message?.take(50).orEmpty()}")
                     }
-                }
-                val o = obj ?: continue
-                val title = o.optString("title", "Video")
-                val desc = o.optString("description", "")
-                val captions = mutableListOf<CaptionTrack>()
-                val caps = o.optJSONArray("captions") ?: JSONArray()
-                for (i in 0 until caps.length()) {
-                    val c = caps.optJSONObject(i) ?: continue
-                    val code = c.optString("language_code", c.optString("languageCode", ""))
-                    val url = c.optString("url").let { if (it.startsWith("/")) "$base$it" else it }
-                    if (url.isNotBlank()) captions.add(CaptionTrack(code, c.optString("label", code), url))
-                }
-                var audioUrl: String? = null
-                var bestAudioScore = Int.MAX_VALUE
-                val adaptive = o.optJSONArray("adaptiveFormats") ?: JSONArray()
-                for (i in 0 until adaptive.length()) {
-                    val a = adaptive.optJSONObject(i) ?: continue
-                    val type = a.optString("type", "")
-                    if (!type.startsWith("audio/")) continue
-                    val u = a.optString("url").ifBlank { null } ?: continue
-                    val br = a.optString("bitrate").toIntOrNull() ?: 500000
-                    val score = br + if (type.contains("opus")) 0 else 100000
-                    if (score < bestAudioScore || audioUrl == null) { bestAudioScore = score; audioUrl = u }
-                }
-                var chosenVideo: String? = null
-                var chosenScore = Int.MAX_VALUE
-                val formats = o.optJSONArray("formatStreams") ?: JSONArray()
-                for (i in 0 until formats.length()) {
-                    val v = formats.optJSONObject(i) ?: continue
-                    val u = v.optString("url").ifBlank { null } ?: continue
-                    val q = v.optString("qualityLabel", v.optString("quality", ""))
-                    val h = Regex("\\d+").find(q)?.value?.toIntOrNull() ?: 9999
-                    if (h < chosenScore || chosenVideo == null) { chosenScore = h; chosenVideo = u }
-                }
-                if (chosenVideo == null) chosenVideo = o.optString("hlsUrl").ifBlank { null }
-                if (chosenVideo == null) {
-                    for (i in 0 until adaptive.length()) {
-                        val a = adaptive.optJSONObject(i) ?: continue
-                        if (!a.optString("type", "").startsWith("video/")) continue
-                        val u = a.optString("url").ifBlank { null } ?: continue
-                        chosenVideo = u
-                        break
-                    }
-                }
-                if (chosenVideo != null || audioUrl != null) {
-                    logResolve("Invidious OK: $host")
-                    return@withContext StreamInfo(chosenVideo, audioUrl, title, desc, captions)
                 }
                 logResolve("Invidious $host: no streams")
             } catch (e: Exception) {
@@ -1961,16 +2222,18 @@ class VideoRepository(private val context: Context) {
 
     suspend fun probeUrl(url: String): ProbeResult = withContext(Dispatchers.IO) {
         try {
-            TvLog.add("PROBE", "probing host=${runCatching { java.net.URI(url).host }.getOrNull()}")
+            val host = runCatching { java.net.URI(url).host }.getOrNull()
+            TvLog.add("PROBE", "probing host=$host")
+            val isYt = TricklenetNet.isYouTubeHost(host)
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", STREAM_USER_AGENT)
-                .header("Referer", "https://www.youtube.com/")
+                .header("User-Agent", if (isYt) STREAM_USER_AGENT else "TricklenetWorldTV/1.0 (Android)")
+                .apply { if (isYt) header("Referer", "https://www.youtube.com/") }
                 .header("Accept-Encoding", "identity")
                 .header("Range", "bytes=0-1023")
                 .get()
                 .build()
-            probeClient.newCall(req).execute().use { resp ->
+            TricklenetNet.execute(probeClient, probeTls12Client, req, "PROBE") { resp ->
                 val body = if (!resp.isSuccessful) runCatching { resp.body?.string()?.take(120) }.getOrNull().orEmpty() else ""
                 val loc = resp.header("Location", "") ?: ""
                 val locHost = runCatching { Uri.parse(loc).host ?: "" }.getOrNull().orEmpty()
@@ -2038,62 +2301,60 @@ class VideoRepository(private val context: Context) {
                 .header("Content-Type", "application/json")
                 .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val body = resp.body?.string() ?: return@use
-                    val o = JSONObject(body)
-                    val details = o.optJSONObject("videoDetails") ?: JSONObject()
-                    val title = details.optString("title", "Video")
-                    val desc = details.optString("shortDescription", "")
-                    val captions = mutableListOf<CaptionTrack>()
-                    val tracks = o.optJSONObject("captions")?.optJSONObject("playerCaptionsTracklistRenderer")?.optJSONArray("captionTracks") ?: JSONArray()
-                    for (i in 0 until tracks.length()) {
-                        val tr = tracks.optJSONObject(i) ?: continue
-                        val code = tr.optString("languageCode")
-                        val name = tr.optJSONObject("name")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text") ?: code
-                        val url = tr.optString("baseUrl")
-                        if (url.isNotBlank()) captions.add(CaptionTrack(code, name, url))
-                    }
-                    val sd = o.optJSONObject("streamingData") ?: JSONObject()
-                    val hasVideo = (sd.optJSONArray("formats")?.length() ?: 0) > 0 || (sd.optJSONArray("adaptiveFormats")?.length() ?: 0) > 0
-                    val hasAudio = hasVideo
-                    val dateInfo = fetchUploadDateWeb(videoId)
-                    return@withContext VideoInfoText(
-                        title, desc, captions, hasVideo = hasVideo, hasAudio = hasAudio,
-                        uploader = details.optString("author", ""),
-                        views = formatViews(details.optString("viewCount", "").toLongOrNull() ?: -1L),
-                        lengthSeconds = details.optString("lengthSeconds", "0").toIntOrNull() ?: 0,
-                        published = dateInfo.first,
-                        publishedAt = dateInfo.second,
-                    )
+            val directInfo = TricklenetNet.execute(client, clientTls12, req, "INFO") { resp ->
+                if (!resp.isSuccessful) return@execute null
+                val body = resp.body?.string() ?: return@execute null
+                val o = JSONObject(body)
+                val details = o.optJSONObject("videoDetails") ?: JSONObject()
+                val title = details.optString("title", "Video")
+                val desc = details.optString("shortDescription", "")
+                val captions = mutableListOf<CaptionTrack>()
+                val tracks = o.optJSONObject("captions")?.optJSONObject("playerCaptionsTracklistRenderer")?.optJSONArray("captionTracks") ?: JSONArray()
+                for (i in 0 until tracks.length()) {
+                    val tr = tracks.optJSONObject(i) ?: continue
+                    val code = tr.optString("languageCode")
+                    val name = tr.optJSONObject("name")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text") ?: code
+                    val url = tr.optString("baseUrl")
+                    if (url.isNotBlank()) captions.add(CaptionTrack(code, name, url))
                 }
+                val sd = o.optJSONObject("streamingData") ?: JSONObject()
+                val hasVideo = (sd.optJSONArray("formats")?.length() ?: 0) > 0 || (sd.optJSONArray("adaptiveFormats")?.length() ?: 0) > 0
+                val hasAudio = hasVideo
+                val dateInfo = fetchUploadDateWeb(videoId)
+                VideoInfoText(
+                    title, desc, captions, hasVideo = hasVideo, hasAudio = hasAudio,
+                    uploader = details.optString("author", ""),
+                    views = formatViews(details.optString("viewCount", "").toLongOrNull() ?: -1L),
+                    lengthSeconds = details.optString("lengthSeconds", "0").toIntOrNull() ?: 0,
+                    published = dateInfo.first,
+                    publishedAt = dateInfo.second,
+                )
             }
+            if (directInfo != null) return@withContext directInfo
         } catch (e: Exception) {
             TvLog.add("INFO", "fetchVideoInfoOnly failed: ${e.javaClass.simpleName} ${e.message?.take(120)}")
         }
-        for (base in pipedInstances.take(3)) {
+        for (base in orderedMirrors(pipedInstances, lastWorkingPiped).take(3)) {
             try {
                 val req = Request.Builder().url("$base/streams/$videoId").header("User-Agent", "TricklenetWorldTV/1.0").build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val o = JSONObject(resp.body?.string() ?: return@use)
-                    val title = o.optString("title", "Video")
-                    val desc = o.optString("description", "")
-                    val captions = mutableListOf<CaptionTrack>()
-                    val subs = o.optJSONArray("subtitles") ?: JSONArray()
-                    for (i in 0 until subs.length()) {
-                        val s = subs.optJSONObject(i) ?: continue
-                        captions.add(CaptionTrack(s.optString("code"), s.optString("name", s.optString("code")), s.optString("url")))
-                    }
-                    val pubText = o.optString("uploadDate", "").ifBlank { o.optString("publishedText", "") }
-                    return@withContext VideoInfoText(
-                        title, desc, captions, hasVideo = true, hasAudio = true,
-                        uploader = o.optString("uploader", ""),
-                        views = formatViews(o.optLong("views", -1L)),
-                        lengthSeconds = o.optInt("duration", 0),
-                        published = pubText,
-                        publishedAt = o.optLong("uploadDateTimestamp", 0L) * 1000L + VideoAge.parseToMillis(pubText),
+                val info = TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "INFO") { resp ->
+                    if (!resp.isSuccessful) return@execute null
+                    val body = resp.body?.string().orEmpty()
+                    if (!body.trimStart().startsWith("{")) return@execute null
+                    val parsed = parsePipedStreams(base, JSONObject(body)) ?: return@execute null
+                    VideoInfoText(
+                        parsed.title, parsed.description, parsed.captions,
+                        hasVideo = parsed.videoUrl != null || parsed.adaptiveVideo.isNotEmpty(),
+                        hasAudio = parsed.audioUrl != null || parsed.adaptiveAudio.isNotEmpty() || parsed.videoMuxed,
+                        uploader = parsed.uploader,
+                        views = parsed.views,
+                        published = parsed.published,
+                        publishedAt = parsed.publishedAt,
                     )
+                }
+                if (info != null) {
+                    lastWorkingPiped = base
+                    return@withContext info
                 }
             } catch (_: Exception) {}
         }
@@ -2177,14 +2438,11 @@ class VideoRepository(private val context: Context) {
             val req = Request.Builder().url(url)
                 .header("User-Agent", "com.google.android.youtube/$innerTubeClientVersion (Linux; U; Android 11) gzip")
                 .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Accept-Encoding", "identity")
                 .build()
-            client.newCall(req).execute().use { resp ->
+            return TricklenetNet.execute(client, clientTls12, req, "CAPTION") { resp ->
                 val body = resp.body?.string().orEmpty()
                 TvLog.add("CAPTION", "http=${resp.code} len=${body.length} fmt=${if(url.contains("fmt=json3")) "json3" else if(url.contains("fmt=srv3")) "srv3" else "raw"} host=${runCatching{Uri.parse(url).host}.getOrNull()}")
-                if (!resp.isSuccessful) return ""
-                val parsed = if (body.trimStart().startsWith("{")) parseJson3(body) else parseXmlOrVtt(body)
-                return parsed
+                if (!resp.isSuccessful) "" else if (body.trimStart().startsWith("{")) parseJson3(body) else parseXmlOrVtt(body)
             }
         }
 
@@ -2322,11 +2580,11 @@ class VideoRepository(private val context: Context) {
             .header("Accept-Language", "en-US,en;q=0.9")
             .build()
         try {
-            client.newCall(req).execute().use { resp ->
+            return@withContext TricklenetNet.execute(mirrorSearchClient, mirrorSearchTls12Client, req, "WEB") { resp ->
                 val body = resp.body?.string().orEmpty()
                 TvLog.add("WEB", "ddg http=${resp.code} len=${body.length}")
                 if (!resp.isSuccessful) {
-                    return@withContext WebSearchResult(message = "Web search returned HTTP ${resp.code}. Try again later or use normal search.")
+                    return@execute WebSearchResult(message = "Web search returned HTTP ${resp.code}. Try again later or use normal search.")
                 }
                 val playable = mutableListOf<VideoItem>()
                 val pages = mutableListOf<VideoItem>()
@@ -2353,8 +2611,10 @@ class VideoRepository(private val context: Context) {
                     playable.isEmpty() -> "No direct video/audio files found (${pages.size} webpages only). Open a webpage below in your browser, or try normal YouTube search."
                     else -> "${playable.size} playable link(s) found; ${pages.size} webpage(s) are browser-only (listed below)."
                 }
-                TvLog.add("WEB", "classified playable=${playable.size} pages=${pages.size}")
-                return@withContext WebSearchResult(playable.take(15), pages.take(8), msg)
+                val dedupPlayable = playable.distinctBy { "${it.id}|${it.url}" }
+                val dedupPages = pages.distinctBy { "${it.id}|${it.url}" }
+                TvLog.add("WEB", "classified playable=${dedupPlayable.size} pages=${dedupPages.size}")
+                WebSearchResult(dedupPlayable.take(15), dedupPages.take(8), msg)
             }
         } catch (e: Exception) {
             TvLog.add("WEB", "search failed: ${e.javaClass.simpleName} ${e.message?.take(120)}")
@@ -2362,10 +2622,10 @@ class VideoRepository(private val context: Context) {
         }
     }
 
-    /** True only when the URL path looks like an actual audio/video file (not an HTML page). */
+    /** True only when the URL path looks like an actual audio/video/HLS file (not an HTML page). */
     private fun isDirectMediaUrl(url: String): Boolean {
         val path = runCatching { Uri.parse(url).path ?: "" }.getOrDefault("").lowercase()
-        return listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
+        return listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".m3u8", ".m3u", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
             .any { path.endsWith(it) }
     }
 
@@ -2377,18 +2637,20 @@ class VideoRepository(private val context: Context) {
      */
     suspend fun probeDirectMedia(url: String): String? = withContext(Dispatchers.IO) {
         val ua = "Mozilla/5.0 (Android 11; Mobile) TricklenetWorldTV/1.0"
-        val knownExt = listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".amr").asSequence().map { it.lowercase() }.toSet()
-        val urlLower = url.lowercase()
-        fun knownExtenisonMatch(): Boolean = knownExt.any { urlLower.endsWith(it) }
+        val knownExt = listOf(".mp4", ".webm", ".m4v", ".mkv", ".mov", ".ts", ".m3u8", ".m3u", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".amr").asSequence().map { it.lowercase() }.toSet()
+        val pathLower = runCatching { Uri.parse(url).path ?: "" }.getOrDefault("").lowercase()
+        fun knownExtenisonMatch(): Boolean = knownExt.any { pathLower.endsWith(it) }
         fun classify(resp: Response): String? {
             val ct = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty().lowercase()
             if (!resp.isSuccessful && resp.code != 206) return "HTTP ${resp.code}"
             if (ct.startsWith("text/html") || ct.startsWith("application/xhtml") || ct.startsWith("text/plain")) {
                 return "this is a webpage ($ct), not a video file"
             }
-            // Accept if Content-Type is video/audio, OR if URL has a known extension
+            // Accept if Content-Type is video/audio/HLS, OR if URL has a known extension
             // (covers application/octet-stream with .mp4/.webm etc., and some servers miss CT).
-            val ctOk = ct.startsWith("video/") || ct.startsWith("audio/") || ct == "application/octet-stream"
+            val ctOk = ct.startsWith("video/") || ct.startsWith("audio/") ||
+                ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" ||
+                ct == "application/octet-stream"
             val extOk = knownExtenisonMatch()
             if ((ctOk || extOk) && !((ct == "application/octet-stream") && !extOk)) return null
             return "unsupported content type ($ct)"
@@ -2398,10 +2660,10 @@ class VideoRepository(private val context: Context) {
             .header("User-Agent", ua)
             .build()
         try {
-            probeClient.newCall(req).execute().use { resp ->
+            TricklenetNet.execute(probeClient, probeTls12Client, req, "PROBE") { resp ->
                 if (resp.code == 416) {
                     val getReq = Request.Builder().url(url).header("User-Agent", ua).build()
-                    return@withContext probeClient.newCall(getReq).execute().use { classify(it) }
+                    return@execute TricklenetNet.execute(probeClient, probeTls12Client, getReq, "PROBE") { classify(it) }
                 }
                 classify(resp)
             }

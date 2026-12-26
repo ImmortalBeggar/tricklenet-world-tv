@@ -59,7 +59,7 @@ internal fun DownloadsTab(
                     TextButton(onClick = onClearCache) { Text("🧹 Clear cache", fontSize = 11.sp) }
                 }
                 if (active.isEmpty()) {
-                    Text("No active downloads. Play a video, then tap ⬇️ Download in the player.",
+                    Text("No active downloads. Tap ⬇️ on any Search result card or on Home.",
                         fontSize = 12.sp, color = Color(0xFF9FB0C9), modifier = Modifier.padding(top = 6.dp))
                 }
             }

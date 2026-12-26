@@ -7,6 +7,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.view.Surface
 import com.tricklenet.tv.data.STREAM_USER_AGENT
+import com.tricklenet.tv.data.TricklenetNet
 import com.tricklenet.tv.data.TvLog
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -43,9 +44,11 @@ object CompanionTranscoder {
     val client: OkHttpClient = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .callTimeout(50, TimeUnit.SECONDS)
         .build()
+
+    private val clientTls12: OkHttpClient by lazy { TricklenetNet.tls12Sibling(client) }
 
     /** Resolve lowest-quality video + audio source URLs using YouTube's own player API. */
     fun resolve(videoId: String): Resolved {
@@ -64,7 +67,7 @@ object CompanionTranscoder {
             .header("User-Agent", UA)
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        client.newCall(req).execute().use { resp ->
+        return TricklenetNet.execute(client, clientTls12, req, "COMPANION") { resp ->
             if (!resp.isSuccessful) throw IOException("YouTube player HTTP ${resp.code}")
             val body = resp.body?.string() ?: throw IOException("empty player response")
             val o = JSONObject(body)
@@ -131,7 +134,7 @@ object CompanionTranscoder {
                 }
             }
             if (videoUrl == null) throw IOException("No source stream available for this video")
-            return Resolved(title, videoUrl, audioUrl)
+            Resolved(title, videoUrl, audioUrl)
         }
     }
 

@@ -28,9 +28,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -49,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -231,6 +235,7 @@ class HomeActivity : ComponentActivity() {
                     playerStatus.value = "Stream link expired (403) - refreshing ($autoRetryCount/3)…"
                     lifecycleScope.launch(Dispatchers.IO) {
                         val fresh = try { r.retryFreshForCurrent() } catch (_: Exception) { null }
+                        val useCap = try { r.currentProfile().preset != "Normal" } catch (_: Exception) { true }
                         withContext(Dispatchers.Main) {
                             if (fresh == null) {
                                 playerStatus.value = "Playback blocked (HTTP 403). Try another video, Normal mode, or Companion."
@@ -241,16 +246,22 @@ class HomeActivity : ComponentActivity() {
                             playbackFailed = false
                             playerStatus.value = "Stream refreshed - resuming…"
                             try {
+                                fun retrySrc(u: String): MediaSource {
+                                    val uri = Uri.parse(u)
+                                    val path = (uri.path ?: "").lowercase()
+                                    val factory = r.mediaDataSourceFactory(useWindowCap = useCap)
+                                    return if (path.endsWith(".m3u8") || path.endsWith(".m3u") || u.contains(".m3u8", ignoreCase = true)) {
+                                        HlsMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri))
+                                    } else {
+                                        ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(uri))
+                                    }
+                                }
                                 val v = fresh.videoUrl
                                 val a = fresh.audioUrl
                                 val src: MediaSource = when {
                                     !fresh.audioOnly && fresh.isMerged && v != null && a != null ->
-                                        MergingMediaSource(
-                                            ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(v))),
-                                            ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(a)))
-                                        )
-                                    fresh.primaryUrl != null ->
-                                        ProgressiveMediaSource.Factory(r.mediaDataSourceFactory()).createMediaSource(MediaItem.fromUri(Uri.parse(fresh.primaryUrl)))
+                                        MergingMediaSource(retrySrc(v), retrySrc(a))
+                                    fresh.primaryUrl != null -> retrySrc(fresh.primaryUrl!!)
                                     else -> return@withContext
                                 }
                                 exo.setMediaSource(src)
@@ -361,6 +372,8 @@ class HomeActivity : ComponentActivity() {
             var results by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
             var webPages by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
             var webNote by remember { mutableStateOf("") }
+            var searchDiag by remember { mutableStateOf("") }
+            var hasSearched by remember { mutableStateOf(false) }
             var loading by remember { mutableStateOf(false) }
             var status by remember { mutableStateOf("Ready. 2G-friendly defaults on.") }
             var nowPlaying by remember { mutableStateOf<VideoItem?>(null) }
@@ -380,7 +393,9 @@ class HomeActivity : ComponentActivity() {
             var searchAge by remember { mutableStateOf(AgeFilter.ANY) }
             var cruiseItems by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
             var cruiseStart by remember { mutableStateOf(0) }
-            var showDownloadPicker by remember { mutableStateOf(false) }
+            var pendingDownloadTarget by remember { mutableStateOf<VideoItem?>(null) }
+            var downloadStayOnCurrentTab by remember { mutableStateOf(false) }
+            var preparingDownloadId by remember { mutableStateOf<String?>(null) }
             var dlWantText by remember { mutableStateOf(true) }
             var dlWantAudio by remember { mutableStateOf(true) }
             var dlWantVideo by remember { mutableStateOf(false) }
@@ -416,7 +431,7 @@ class HomeActivity : ComponentActivity() {
                 // everything else (mp4/webm/ts/audio files) stays on ProgressiveMediaSource.
                 val uri = Uri.parse(url)
                 val pathLower = (uri.path ?: "").lowercase()
-                val isHls = pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u")
+                val isHls = pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u") || url.contains(".m3u8", ignoreCase = true)
                 // ⚡ Normal mode = direct, browser-like continuous fetch with full ExoPlayer buffering;
                 // every other preset keeps the 256 KB bounded window for low-data links.
                 val windowCap = preset != "Normal"
@@ -633,6 +648,7 @@ class HomeActivity : ComponentActivity() {
                         status = "Playing: $streamTitle (${if (finalPlayable.audioOnly) "audio" else finalPlayable.label.ifBlank { "video" }})"
                         updatePlaybackNotification(true)
                     } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
                         if (gen != playGeneration) return@launch
                         val msg = e.message ?: "unknown error"
                         TvLog.add("PLAY", "exception ${e.javaClass.simpleName}: ${msg.take(160)}")
@@ -744,17 +760,26 @@ class HomeActivity : ComponentActivity() {
                 if (qq.isBlank()) { toast("Enter a search query"); return }
                 scope.launch {
                     loading = true
+                    hasSearched = true
+                    searchDiag = ""
                     status = "Searching..."
                     try {
                         val r = repo.search(qq, searchMode, searchAge)
                         results = r
                         webPages = emptyList()
                         webNote = ""
+                        searchDiag = repo.searchDiagnostics()
                         repo.addSearchHistory(qq, searchMode)
-                        status = if (r.isEmpty()) "No results. Try another query or mode." else "Found ${r.size} results${if (searchAge != AgeFilter.ANY) " (${searchAge.label})" else ""}."
-                        if (r.isEmpty()) toast(status)
+                        status = if (r.isEmpty()) {
+                            "No results${if (searchDiag.isNotBlank()) " ($searchDiag)" else ". Try another query or mode."}"
+                        } else {
+                            "Found ${r.size} results${if (searchAge != AgeFilter.ANY) " (${searchAge.label})" else ""}."
+                        }
+                        if (r.isEmpty()) toast("No results — check status/Doctor for details")
                     } catch (e: Exception) {
-                        status = "Search failed: ${e.message}"
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        searchDiag = e.message ?: e.javaClass.simpleName
+                        status = "Search failed: $searchDiag"
                         toast(status)
                     } finally {
                         loading = false
@@ -762,16 +787,30 @@ class HomeActivity : ComponentActivity() {
                 }
             }
 
+            fun promptDownload(item: VideoItem, stayOnTab: Boolean = false) {
+                pendingDownloadTarget = item
+                downloadStayOnCurrentTab = stayOnTab
+                dlWantText = true
+                dlWantAudio = preset != "Text / TTS"
+                dlWantVideo = preset == "Normal"
+            }
+
             /** Downloads only the offline assets the user ticked; audio-only never fetches video bytes. */
-            fun startDownload(wantText: Boolean, wantAudio: Boolean, wantVideo: Boolean) {
-                val item = nowPlaying ?: run { toast("Play/select a video first, then download."); return }
+            fun startDownload(
+                item: VideoItem,
+                wantText: Boolean,
+                wantAudio: Boolean,
+                wantVideo: Boolean,
+                stayOnTab: Boolean = false,
+            ) {
                 val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
-                val title = streamTitle.ifBlank { item.title }
+                val title = (if (nowPlaying?.id == item.id && streamTitle.isNotBlank()) streamTitle else item.title)
+                    .ifBlank { "Video $id" }
                 scope.launch {
-                    loading = true
-                    status = "Preparing offline download..."
+                    preparingDownloadId = id
+                    status = "Preparing download: ${title.take(36)}…"
                     try {
-                        var transcript = transcriptText
+                        var transcript = if (nowPlaying?.id == item.id) transcriptText else ""
                         if (wantText && (transcript.isBlank() || transcript.startsWith("("))) {
                             transcript = runCatching { repo.fetchTranscript(id, asrFirst = true) }.getOrDefault("")
                         }
@@ -792,12 +831,22 @@ class HomeActivity : ComponentActivity() {
                                 tier = "Transcript", isAudio = false, transcriptFile = tf.absolutePath,
                             ))
                             toast("📄 Transcript saved offline")
-                            status = "📄 Transcript saved (${formatBytes(tf.length())}) to Library → Downloads."
-                            tab = Tab.LIBRARY
-                            librarySection = "downloads"
+                            status = "📄 Transcript saved (${formatBytes(tf.length())}) to Library → Saved."
+                            if (!stayOnTab) {
+                                tab = Tab.LIBRARY
+                                librarySection = "downloads"
+                            }
                             return@launch
                         }
                         val directUrl = if (item.url.startsWith("http") && repo.extractVideoId(item.url) == null) item.url else null
+                        if (directUrl != null) {
+                            val problem = withContext(Dispatchers.IO) { repo.probeDirectMedia(directUrl) }
+                            if (problem != null) {
+                                status = "Cannot download this link: $problem."
+                                toast("Not a downloadable media file")
+                                return@launch
+                            }
+                        }
                         val info = if (directUrl != null) {
                             StreamInfo(directUrl, directUrl, title)
                         } else {
@@ -808,6 +857,7 @@ class HomeActivity : ComponentActivity() {
                             toast(status)
                             return@launch
                         }
+                        val resolvedTitle = info.title.ifBlank { title }
                         val profile = repo.currentProfile()
                         val adjusted = profile.copy(
                             audioOnly = !wantVideo,
@@ -823,19 +873,22 @@ class HomeActivity : ComponentActivity() {
                         }
                         val tier = if (!wantVideo) "audio" else playable.label.ifBlank { "video" } +
                             (if (wantAudio) "" else " (video)")
-                        val job = dl.enqueue(id, title, playable, tier, usableText)
+                        val job = dl.enqueue(id, resolvedTitle, playable, tier, usableText)
                         if (job == null) { toast("No playable stream to download"); return@launch }
-                        toast("📥 Added to Library → Active • reuses playback cache")
-                        status = "📥 Download queued (${tier}${if (usableText.isNotBlank()) " + text" else ""}) — see Library → ⬇️ Active for pause / resume."
-                        tab = Tab.LIBRARY
-                        librarySection = "active"
-                        fullDownloadManager = false
+                        toast("📥 Queued in Library → Active (${resolvedTitle.take(28)})")
+                        status = "📥 Download queued (${tier}${if (usableText.isNotBlank()) " + text" else ""}) — see Library → ⬇️ Active."
+                        if (!stayOnTab) {
+                            tab = Tab.LIBRARY
+                            librarySection = "active"
+                            fullDownloadManager = false
+                        }
                         cacheSize = repo.chunkCache.sizeBytes()
                     } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
                         status = "Download prepare failed: ${e.message?.take(120)}"
                         toast(status)
                     } finally {
-                        loading = false
+                        if (preparingDownloadId == id) preparingDownloadId = null
                     }
                 }
             }
@@ -1060,6 +1113,9 @@ class HomeActivity : ComponentActivity() {
                         when (tab) {
                             Tab.HOME -> HomeTab(
                                 preset = preset,
+                                loading = loading,
+                                playbackFailed = playbackFailed,
+                                statusText = status,
                                 onApplyPreset = { name -> scope.launch { repo.applyPreset(name); status = "Mode: $name" } },
                                 showPlayer = showPlayer,
                                 exo = exo,
@@ -1170,18 +1226,20 @@ class HomeActivity : ComponentActivity() {
                                 downloadBusy = downloadBusy,
                                 downloadProgress = downloadProgress,
                                 onDownload = {
-                                    if (nowPlaying == null) toast("Play/select a video first, then download.")
-                                    else {
-                                        dlWantText = true
-                                        dlWantAudio = preset != "Text / TTS"
-                                        dlWantVideo = preset == "Normal"
-                                        showDownloadPicker = true
-                                    }
+                                    val item = nowPlaying
+                                    if (item == null) toast("Play/select a video first, then download.")
+                                    else promptDownload(item, stayOnTab = false)
                                 },
+                                onDownloadItem = { promptDownload(it, stayOnTab = true) },
+                                dlJobs = dlJobs,
+                                savedItems = libraryItems,
+                                preparingDownloadId = preparingDownloadId,
                                 lastResolvedUrl = lastResolvedUrl,
                                 repo = repo,
                                 recents = recents,
                                 onPlay = { playItem(it) },
+                                onRetryCurrent = { nowPlaying?.let { playItem(it) } },
+                                onOpenDoctor = { tab = Tab.DOCTOR },
                                 onStartCruise = { startCruise() },
                                 onStopPlayback = {
                                     exo.pause()
@@ -1198,6 +1256,9 @@ class HomeActivity : ComponentActivity() {
                                 onMode = { searchMode = it },
                                 searchAge = searchAge,
                                 onAge = { searchAge = it },
+                                loading = loading,
+                                hasSearched = hasSearched,
+                                searchDiag = searchDiag,
                                 onSearch = { doSearch() },
                                 onWebSearch = { doWebSearch() },
                                 results = results,
@@ -1207,6 +1268,11 @@ class HomeActivity : ComponentActivity() {
                                 onHistoryClick = { query = it.query; searchMode = it.mode; doSearch(it.query) },
                                 onClearHistory = { scope.launch { repo.clearHistory(); toast("History cleared") } },
                                 onPlay = { playItem(it) },
+                                onDownload = { promptDownload(it, stayOnTab = true) },
+                                dlJobs = dlJobs,
+                                savedItems = libraryItems,
+                                preparingDownloadId = preparingDownloadId,
+                                repo = repo,
                                 onStartCruise = { startCruise() },
                                 onOpenPage = { url ->
                                     runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
@@ -1397,6 +1463,7 @@ class HomeActivity : ComponentActivity() {
                                 v.player = exo
                                 v.resizeMode = if (fsFill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                             },
+                            onRelease = { v -> v.player = null },
                             modifier = Modifier.fillMaxSize()
                         )
                         Row(
@@ -1426,10 +1493,10 @@ class HomeActivity : ComponentActivity() {
                         }
                     }
                 }
-                if (showDownloadPicker) {
+                pendingDownloadTarget?.let { target ->
                     AlertDialog(
-                        onDismissRequest = { showDownloadPicker = false },
-                        title = { Text("⬇️ What to save offline?") },
+                        onDismissRequest = { pendingDownloadTarget = null },
+                        title = { Text("⬇️ Save offline: ${target.title.take(36)}") },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Tick only what you need — unchecked parts download 0 bytes.", fontSize = 12.sp, color = Color(0xFF9FB0C9))
@@ -1461,11 +1528,11 @@ class HomeActivity : ComponentActivity() {
                         },
                         confirmButton = {
                             TextButton(onClick = {
-                                showDownloadPicker = false
-                                startDownload(dlWantText, dlWantAudio, dlWantVideo)
+                                pendingDownloadTarget = null
+                                startDownload(target, dlWantText, dlWantAudio, dlWantVideo, stayOnTab = downloadStayOnCurrentTab)
                             }) { Text("Download") }
                         },
-                        dismissButton = { TextButton(onClick = { showDownloadPicker = false }) { Text("Cancel") } }
+                        dismissButton = { TextButton(onClick = { pendingDownloadTarget = null }) { Text("Cancel") } }
                     )
                 }
               }
@@ -1555,6 +1622,9 @@ class HomeActivity : ComponentActivity() {
 @Composable
 private fun HomeTab(
     preset: String,
+    loading: Boolean,
+    playbackFailed: Boolean,
+    statusText: String,
     onApplyPreset: (String) -> Unit,
     showPlayer: Boolean,
     exo: ExoPlayer,
@@ -1590,10 +1660,16 @@ private fun HomeTab(
     downloadBusy: Boolean,
     downloadProgress: String,
     onDownload: () -> Unit,
+    onDownloadItem: (VideoItem) -> Unit,
+    dlJobs: List<DownloadJob>,
+    savedItems: List<LibraryItem>,
+    preparingDownloadId: String?,
     lastResolvedUrl: String,
     repo: VideoRepository,
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
+    onRetryCurrent: () -> Unit,
+    onOpenDoctor: () -> Unit,
     onStartCruise: () -> Unit,
     onStopPlayback: () -> Unit,
 ) {
@@ -1647,8 +1723,24 @@ private fun HomeTab(
                                     }
                                 },
                                 update = { it.player = exo },
+                                onRelease = { it.player = null },
                                 modifier = Modifier.fillMaxSize()
                             )
+                            if (loading) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0x99000000)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(16.dp)
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                                        Text(statusText.ifBlank { "Resolving stream…" }, fontSize = 12.sp, color = Color(0xFFE6EDF7), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
                             FilledTonalIconButton(
                                 onClick = { onFullscreen(true) },
                                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(38.dp)
@@ -1735,6 +1827,18 @@ private fun HomeTab(
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
                         ) { Text("■", maxLines = 1) }
                     }
+                    if (nowPlaying != null && !loading && (playbackFailed || statusText.startsWith("Play failed") || statusText.startsWith("Could not resolve"))) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ActionPill("🔄 Retry play", onRetryCurrent)
+                            if (!audioOnly) ActionPill("🎧 Audio only", { onApplyPreset("Audio only"); onRetryCurrent() })
+                            ActionPill("⬇️ Download", onDownload)
+                            ActionPill("🩺 Doctor", onOpenDoctor)
+                        }
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
                             onClick = onToggleFavorite,
@@ -1809,7 +1913,7 @@ private fun HomeTab(
                     if (downloadProgress.isNotBlank()) {
                         Text(downloadProgress, fontSize = 11.sp, color = Color(0xFF9BE7A8))
                     }
-                    Text("Tip: Download saves the same stream you are playing (after Play). Saved files appear in Library → Downloads and re-play offline with no data.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+                    Text("Tip: Download saves the same stream you are playing (after Play). Saved files appear in Library → Saved and re-play offline with no data.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                     Text("TTS: ${ttsStatus} • Uses your phone's TTS engine (offline if an offline voice is installed).", fontSize = 11.sp, color = Color(0xFFB8C7DD))
                     if (streamDesc.isNotBlank()) {
                         Text("Description", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -1874,8 +1978,20 @@ private fun HomeTab(
         if (recents.isEmpty()) {
             item { Text("No recent videos yet. Search and play something.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
         } else {
-            items(recents.take(10), key = { it.id + it.url }) { item ->
-                VideoRow(item = item, onPlay = { onPlay(item) })
+            val savedIds = savedItems.flatMap { listOfNotNull(repo.extractVideoId(it.sourceUrl), it.sourceUrl.takeIf { s -> s.isNotBlank() }, it.id) }.toSet()
+            itemsIndexed(recents.take(10), key = { idx, it -> "rec:$idx:${it.id}:${it.url}" }) { _, item ->
+                val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                val dlJob = dlJobs.firstOrNull {
+                    it.videoId == vid && it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED
+                }
+                VideoRow(
+                    item = item,
+                    onPlay = { onPlay(item) },
+                    onDownload = { onDownloadItem(item) },
+                    activeDownload = dlJob,
+                    isSaved = vid in savedIds || item.url in savedIds,
+                    isPreparingDownload = preparingDownloadId == vid,
+                )
             }
         }
         item { Spacer(Modifier.height(16.dp)) }
@@ -1883,7 +1999,14 @@ private fun HomeTab(
 }
 
 @Composable
-private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
+private fun VideoRow(
+    item: VideoItem,
+    onPlay: () -> Unit,
+    onDownload: (() -> Unit)? = null,
+    activeDownload: DownloadJob? = null,
+    isSaved: Boolean = false,
+    isPreparingDownload: Boolean = false,
+) {
     Card(
         modifier = Modifier.fillMaxWidth().clickable { onPlay() },
         colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)),
@@ -1918,6 +2041,41 @@ private fun VideoRow(item: VideoItem, onPlay: () -> Unit) {
                         Text(
                             "💦 ~${formatBytes(secs.toLong() * 2_000L)} @ 16 kbps (2G)",
                             fontSize = 10.sp, color = Color(0xFF9BE7A8), maxLines = 1
+                        )
+                    }
+                    if (isSaved) {
+                        Text("✅ Saved", fontSize = 10.sp, color = Color(0xFF86EFAC), maxLines = 1)
+                    }
+                }
+                if (activeDownload != null) {
+                    val pct = if (activeDownload.totalBytes > 0L) " ${(activeDownload.progress * 100).toInt()}%" else ""
+                    Text(
+                        "${activeDownload.status.label}$pct • ${formatBytes(activeDownload.bytes)}",
+                        fontSize = 10.sp,
+                        color = if (activeDownload.status == DlStatus.ERROR) Color(0xFFFFB4A2) else Color(0xFF9BE7A8),
+                        maxLines = 1
+                    )
+                }
+            }
+            if (onDownload != null) {
+                Spacer(Modifier.width(6.dp))
+                FilledTonalButton(
+                    onClick = onDownload,
+                    enabled = !isPreparingDownload,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
+                ) {
+                    if (isPreparingDownload) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(
+                            when {
+                                activeDownload?.status == DlStatus.RUNNING || activeDownload?.status == DlStatus.QUEUED -> "⏳"
+                                activeDownload?.status == DlStatus.ERROR -> "🔄"
+                                isSaved -> "✓⬇️"
+                                else -> "⬇️"
+                            },
+                            fontSize = 13.sp
                         )
                     }
                 }
@@ -1974,7 +2132,7 @@ private fun LibraryTab(
             if (activeJobs.isEmpty()) {
                 item { Text("No active downloads. Play a video, then tap “⬇️ Download this video to Library” on the Home tab.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
-                items(activeJobs, key = { it.key }) { j ->
+                itemsIndexed(activeJobs, key = { idx, j -> "job:$idx:${j.key}" }) { _, j ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(j.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2009,7 +2167,7 @@ private fun LibraryTab(
             if (items.isEmpty()) {
                 item { Text("No downloads yet. Play a video, then tap “⬇️ Download this video to Library” on the Home tab (or Save a Companion stream from the Companion tab).", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
-                items(items, key = { it.id }) { d ->
+                itemsIndexed(items, key = { idx, d -> "saved:$idx:${d.id}" }) { _, d ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(d.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2034,7 +2192,7 @@ private fun LibraryTab(
             if (watched.isEmpty()) {
                 item { Text("Nothing watched yet. Videos you play are remembered here.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
-                items(watched, key = { it.id + it.url }) { v ->
+                itemsIndexed(watched, key = { idx, v -> "wat:$idx:${v.id}:${v.url}" }) { _, v ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f).clickable { onPlayWatched(v) }) {
@@ -2137,6 +2295,9 @@ private fun SearchTab(
     onMode: (SearchMode) -> Unit,
     searchAge: AgeFilter,
     onAge: (AgeFilter) -> Unit,
+    loading: Boolean,
+    hasSearched: Boolean,
+    searchDiag: String,
     onSearch: () -> Unit,
     onWebSearch: () -> Unit,
     results: List<VideoItem>,
@@ -2146,9 +2307,17 @@ private fun SearchTab(
     onHistoryClick: (SearchEntry) -> Unit,
     onClearHistory: () -> Unit,
     onPlay: (VideoItem) -> Unit,
+    onDownload: (VideoItem) -> Unit,
+    dlJobs: List<DownloadJob>,
+    savedItems: List<LibraryItem>,
+    preparingDownloadId: String?,
+    repo: VideoRepository,
     onOpenPage: (String) -> Unit,
     onStartCruise: () -> Unit,
 ) {
+    val savedIds = remember(savedItems) {
+        savedItems.flatMap { listOfNotNull(repo.extractVideoId(it.sourceUrl), it.sourceUrl.takeIf { s -> s.isNotBlank() }, it.id) }.toSet()
+    }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("🔎 Search videos", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC)) }
         item {
@@ -2169,16 +2338,24 @@ private fun SearchTab(
         item {
             OutlinedTextField(
                 value = query, onValueChange = onQuery, modifier = Modifier.fillMaxWidth(),
-                label = { Text("Search / URL") }, placeholder = { Text(searchMode.hint) }, singleLine = true
+                label = { Text("Search / URL") }, placeholder = { Text(searchMode.hint) }, singleLine = true,
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        TextButton(onClick = { onQuery("") }) { Text("✕") }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { if (!loading) onSearch() })
             )
         }
         item {
-            Button(onClick = onSearch, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Search, null); Spacer(Modifier.width(6.dp)); Text("▶ Search (YouTube/URL)")
+            Button(onClick = onSearch, enabled = !loading && query.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Search, null); Spacer(Modifier.width(6.dp))
+                Text(if (loading) "⏳ Searching..." else "▶ Search (YouTube/URL)")
             }
         }
         item {
-            OutlinedButton(onClick = onWebSearch, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onWebSearch, enabled = !loading && query.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
                 Text("🌐 Find non-YouTube video links (web)")
             }
         }
@@ -2188,7 +2365,7 @@ private fun SearchTab(
             }
         }
         item {
-            Text("Web search separates real video/audio files and YouTube links (playable) from ordinary webpages (browser only). Webpages are never sent to the player.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
+            Text("Tap any result to play, or tap ⬇️ on a card to download directly (Transcript / Audio / Video). Webpages open in browser only.", fontSize = 11.sp, color = Color(0xFF9FB0C9))
         }
         if (webNote.isNotBlank()) {
             item { Text(webNote, fontSize = 12.sp, color = Color(0xFFFFD38A)) }
@@ -2208,15 +2385,61 @@ private fun SearchTab(
                 }
             }
         }
-        item { Text("Results", fontWeight = FontWeight.Bold, fontSize = 15.sp) }
-        if (results.isEmpty()) {
-            item { Text("No results yet.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (results.isEmpty()) "Results" else "Results (${results.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                if (!loading && results.isNotEmpty() && searchDiag.isNotBlank()) {
+                    Text("• $searchDiag", fontSize = 10.sp, color = Color(0xFF9FB0C9), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (loading) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    Text("Searching low-data endpoints…", fontSize = 12.sp, color = Color(0xFF9BE7A8))
+                }
+            }
+        } else if (results.isEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        if (!hasSearched) "No results yet."
+                        else "No results found.${if (searchDiag.isNotBlank()) "\nDetails: $searchDiag" else ""}",
+                        fontSize = 12.sp,
+                        color = if (hasSearched && searchDiag.isNotBlank()) Color(0xFFFFD38A) else Color(0xFF9FB0C9)
+                    )
+                    if (hasSearched && query.isNotBlank()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = onSearch) { Text("🔄 Retry") }
+                            OutlinedButton(onClick = onWebSearch) { Text("🌐 Web search") }
+                        }
+                    }
+                }
+            }
         } else {
-            items(results, key = { it.id + it.url }) { item -> VideoRow(item, onPlay = { onPlay(item) }) }
+            itemsIndexed(results, key = { idx, item -> "res:$idx:${item.id}:${item.url}" }) { _, item ->
+                val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                val dlJob = dlJobs.firstOrNull {
+                    it.videoId == vid && it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED
+                }
+                VideoRow(
+                    item = item,
+                    onPlay = { onPlay(item) },
+                    onDownload = { onDownload(item) },
+                    activeDownload = dlJob,
+                    isSaved = vid in savedIds || item.url in savedIds,
+                    isPreparingDownload = preparingDownloadId == vid,
+                )
+            }
         }
         if (webPages.isNotEmpty()) {
             item { Text("🌐 Webpages (browser only, not playable here)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF9FB0C9)) }
-            items(webPages, key = { "page:" + it.id }) { page ->
+            itemsIndexed(webPages, key = { idx, page -> "page:$idx:${page.id}" }) { _, page ->
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { onOpenPage(page.url) }.padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -2541,7 +2764,7 @@ private fun HelpTab() {
             Text("Switch in ⚙️ Modes → Playback mode. Companion needs an address + code from the Companion tab.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
         } }
         item { SectionCard("6. Library & Downloads") {
-            Text("📚 Library → Downloads lists saved files (size, date, Play offline, Delete). 👀 Watching remembers videos you played so you can re-open them without searching again.")
+            Text("📚 Library → Saved lists downloaded files (size, date, Play offline, Delete). Tap ⬇️ right on any Search result card or on Home to download. 👀 Watching remembers videos you played so you can re-open them without searching again.")
         } }
         item { SectionCard("🎢 Cruise & 🔊 TTS") {
             Text("Cruise (reels-style): play/search something, then tap “🎢 Cruise” on Home or Search. Swipe up for the next video (only one video is loaded at a time). Tap ✖ Exit or press Back to stop and save data.")
@@ -2589,6 +2812,18 @@ private fun AboutTab() {
         item { SectionCard("Version") {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+        } }
+        item { SectionCard("Fixed in 1.0.37") {
+            Text("• 💥 Fixed post-search playback crash: restored Android WAKE_LOCK permission required by ExoPlayer's C.WAKE_MODE_NETWORK, deduplicated search/web results + added index-safe Compose LazyColumn keys, detached PlayerView cleanly on tab switch, and skipped chunk-caching .m3u8 playlists.")
+            Text("• ⬇️ Direct download from Search & Recents: every result card now has a ⬇️ Download button (Transcript / Audio / Video picker) with live queue progress & Saved badges, without interrupting current playback.")
+            Text("• ✨ Search & Player UX: added query Clear (✕) button, result count & endpoint badge, inline resolving spinner over the player, and 1-tap Retry / Audio-only / Download / Doctor recovery actions if a stream fails.")
+        } }
+        item { SectionCard("Fixed in 1.0.36") {
+            Text("• 🛡️ Slow-network TLS 1.2 fallback: automatically switches from large TLS 1.3 ClientHellos to compact TLS 1.2 when restricted/2G links drop or stall handshakes.")
+            Text("• 🔎 Fast low-data Search: skips dead Piped/Invidious mirrors, remembers working instances, prefers lightweight ~18 KB search on 2G presets, fixes Channel/URL/live-link search, adds keyboard Search key + inline diagnostics/retry.")
+            Text("• 📺 Fixed 256 KB cutoff in 2G / Audio / Tricklenet presets: CachedStreamDataSource now returns the true stream length and seamlessly chains 256 KB chunks without premature EOF.")
+            Text("• ⚡ Faster playback startup on slow links: pre-playback probes only re-resolve on HTTP 403/410 (not timeouts), Piped/Invidious fallback preserves audio+video merging, HLS (.m3u8) probing works, and ExoPlayer starts with a 2G-tuned buffer.")
+            Text("• ⬇️ Download queue fix: retrying/re-enqueuing failed jobs now restarts the pump immediately and discovers length from Content-Range.")
         } }
         item { SectionCard("Fixed in 1.0.35") {
             Text("• 🎢 Cruise mode: readable light text on the dark background; swiping the video or info block switches the video immediately (old stream is stopped right away, no lag).")

@@ -45,23 +45,35 @@ object MediaDownloader {
     private fun clientFor(base: OkHttpClient): OkHttpClient = base.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     /** Opens one bounded Range chunk, following googlevideo 302s manually (same as playback). */
-    private fun openChunk(client: OkHttpClient, initialUrl: String, rangeHdr: String): okhttp3.Response {
+    private fun openChunk(client: OkHttpClient, tls12Client: OkHttpClient, initialUrl: String, rangeHdr: String): okhttp3.Response {
         var cur = initialUrl
         val seen = mutableSetOf<String>()
         for (hop in 0..5) {
             if (!seen.add(cur)) throw HttpFailure(-1, "?")
+            val reqHost = runCatching { Uri.parse(cur).host }.getOrNull()
+            val isYt = TricklenetNet.isYouTubeHost(reqHost)
             val req = Request.Builder().url(cur)
-                .header("User-Agent", STREAM_USER_AGENT)
+                .header("User-Agent", if (isYt) STREAM_USER_AGENT else "TricklenetWorldTV/1.0 (Android)")
                 .header("Accept-Encoding", "identity")
-                .header("Referer", "https://www.youtube.com/")
+                .apply { if (isYt) header("Referer", "https://www.youtube.com/") }
                 .header("Range", rangeHdr)
                 .get().build()
-            val resp = client.newCall(req).execute()
+            val active = if (TricklenetNet.preferTls12) tls12Client else client
+            val resp = try {
+                active.newCall(req).execute()
+            } catch (e: Exception) {
+                if (active !== tls12Client && (TricklenetNet.isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+                    TricklenetNet.preferTls12 = true
+                    TvLog.add("DOWNLOAD", "TLS fallback -> TLS 1.2 (${e.javaClass.simpleName})")
+                    tls12Client.newCall(req).execute()
+                } else throw e
+            }
             val code = resp.code
             val host = resp.request.url.host
             if (code in 300..399) {
@@ -123,8 +135,10 @@ object MediaDownloader {
         cancel: () -> Boolean,
     ): Pair<Long, Long> = withContext(Dispatchers.IO) {
         val client = clientFor(baseClient)
+        val tls12Client = TricklenetNet.tls12Sibling(client)
         val tmp = partFor(dest)
-        val clen = contentLengthFor(url)
+        var clen = contentLengthFor(url)
+        if (clen <= 0L) clen = cache.totalFor(cacheKey)
         var written = if (tmp.exists()) tmp.length() else 0L
         // Align to cache chunk boundary (on resume, partially written tail chunk is re-fetched).
         val aligned = (written / MediaChunkCache.CHUNK) * MediaChunkCache.CHUNK
@@ -164,7 +178,13 @@ object MediaDownloader {
                     val rangeHdr = "bytes=$chunkStart-$chunkEnd"
                     attempt++
                     try {
-                        openChunk(client, currentUrl, rangeHdr).use { resp ->
+                        openChunk(client, tls12Client, currentUrl, rangeHdr).use { resp ->
+                            if (clen <= 0L) {
+                                val cr = resp.header("Content-Range", "")
+                                Regex("""/(\d+)$""").find(cr ?: "")?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
+                                    if (it > 0L) clen = it
+                                }
+                            }
                             val body = resp.body ?: throw java.io.IOException("Empty body")
                             val src = body.byteStream()
                             val buf = ByteArray(32 * 1024)

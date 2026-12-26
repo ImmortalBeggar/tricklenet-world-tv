@@ -43,6 +43,8 @@ class MediaChunkCache(context: Context) {
     fun keyFor(url: String, videoIdHint: String? = null): String? {
         if (url.isBlank()) return null
         val u = runCatching { Uri.parse(url) }.getOrNull()
+        val pathLower = u?.path.orEmpty().lowercase()
+        if (pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u")) return null
         val ident = if (u != null && (u.scheme == "http" || u.scheme == "https")) {
             val itag = u.getQueryParameter("itag")
             if (itag != null) {
@@ -133,6 +135,7 @@ class MediaChunkCache(context: Context) {
             val total = if (totalHint > 0) totalHint else meta.total
             val start = chunkStart(index)
             val len = if (total > start) minOf(CHUNK, total - start) else CHUNK
+            if (len <= 0L || len > CHUNK) return@synchronized null
             val out = ByteArray(len.toInt())
             runCatching {
                 RandomAccessFile(dataFile(dir), "r").use { raf ->
@@ -197,7 +200,12 @@ class MediaChunkCache(context: Context) {
                         bf.writeBytes(sized)
                     }
                 }
-                writeMeta(dir, meta.copy(total = if (meta.total > 0) meta.total else total, lastUsed = System.currentTimeMillis()))
+                val newTotal = when {
+                    eof && total > 0L -> total
+                    meta.total > 0L -> meta.total
+                    else -> total
+                }
+                writeMeta(dir, meta.copy(total = newTotal, lastUsed = System.currentTimeMillis()))
             }.onFailure { TvLog.add("CACHE", "write failed key=$key idx=$index: ${it.message?.take(80)}") }
         }
         evictIfNeeded()
@@ -243,13 +251,94 @@ class CachedStreamDataSource(
     private val cache: MediaChunkCache,
     private val keyHint: () -> String? = { null },
 ) : DataSource {
+    private var baseSpec: DataSpec? = null
     private var uri: Uri? = null
+    private var cacheKey: String? = null
+    private var totalHint: Long = -1L
+    private var currentPos: Long = 0L
+    private var streamRemaining: Long = C.LENGTH_UNSET.toLong()
     private var cacheBytes: ByteArrayInputStream? = null
     private var cacheRemaining = 0L
     private var tee: ChunkTee? = null
+    private var chunkStart: Long = 0L
+    private var chunkEnd: Long = 0L
+    private var chunkBytesRead: Long = 0L
 
     override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
         network.addTransferListener(transferListener)
+    }
+
+    private fun parseTotalFromHeaders(headers: Map<String, List<String>>): Long? {
+        val cr = headers.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+            ?.value?.firstOrNull() ?: return null
+        return Regex("""/(\d+)$""").find(cr.trim())?.groupValues?.getOrNull(1)?.toLongOrNull()
+    }
+
+    private fun openChunkAt(pos: Long, isContinuation: Boolean): Boolean {
+        val key = cacheKey ?: return false
+        val spec0 = baseSpec ?: return false
+        val idx = cache.chunkIndex(pos)
+        val start = cache.chunkStart(idx)
+        val skip = (pos - start).toInt().coerceAtLeast(0)
+        val cached = cache.readChunk(key, idx, totalHint)
+
+        // Fast path: requested chunk already on disk -> zero data used.
+        if (cached != null) {
+            if (skip >= cached.size) return false
+            val available = cached.size - skip
+            cacheBytes = ByteArrayInputStream(cached, skip, available)
+            cacheRemaining = available.toLong()
+            chunkStart = start
+            chunkEnd = start + cached.size - 1L
+            chunkBytesRead = 0L
+            TvLog.add("CACHE", "HIT key=$key idx=$idx bytes=$available (saved mobile data)")
+            return true
+        }
+
+        // Fetch the full aligned 256 KB chunk so subsequent reads/seeks inside it are also cached.
+        var end = start + MediaChunkCache.CHUNK - 1L
+        if (totalHint > 0L) end = minOf(end, totalHint - 1L)
+        if (end < start) return false
+        val alignedLen = (end - start + 1L).coerceAtLeast(1L)
+        val spec = spec0.buildUpon().setPosition(start).setLength(alignedLen).build()
+        val netLen = try {
+            network.open(spec)
+        } catch (e: HttpStatusException) {
+            if (e.code == 416 && isContinuation) return false
+            throw e
+        }
+        if (totalHint <= 0L) {
+            parseTotalFromHeaders(network.responseHeaders)?.let { t ->
+                if (t > 0L) totalHint = t
+            }
+            if (totalHint <= 0L && netLen > alignedLen) {
+                totalHint = start + netLen
+            }
+        }
+        if (totalHint > 0L) end = minOf(end, totalHint - 1L)
+        tee = ChunkTee(cache, key, idx, totalHint, start, end)
+        chunkStart = start
+        chunkEnd = end
+        chunkBytesRead = skip.toLong()
+
+        // Consume skipped prefix into the cache too (so the chunk stays contiguous).
+        var left = skip
+        val buf = ByteArray(16 * 1024)
+        while (left > 0) {
+            val t0 = System.nanoTime()
+            val n = network.read(buf, 0, minOf(left, buf.size))
+            if (n == C.RESULT_END_OF_INPUT || n <= 0) {
+                tee?.finish(eof = true)
+                tee = null
+                network.close()
+                return false
+            }
+            tee!!.write(buf, 0, n)
+            LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
+            left -= n
+        }
+        TvLog.add("CACHE", "MISS key=$key idx=$idx fetch=$alignedLen total=$totalHint")
+        return true
     }
 
     override fun open(dataSpec: DataSpec): Long {
@@ -257,69 +346,77 @@ class CachedStreamDataSource(
         val url = dataSpec.uri.toString()
         val key = cache.keyFor(url, keyHint())
         if (key == null) return network.open(dataSpec)
+        baseSpec = dataSpec
         uri = dataSpec.uri
-        val totalHint = Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        cacheKey = key
+        currentPos = dataSpec.position
+        totalHint = Regex("(?<=[?&])clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
             ?: cache.totalFor(key).takeIf { it > 0 } ?: -1L
-        val idx = cache.chunkIndex(dataSpec.position)
-        val cached = cache.readChunk(key, idx, totalHint)
 
-        // Fast path: requested chunk already on disk -> zero data used.
-        if (cached != null) {
-            val skip = (dataSpec.position - cache.chunkStart(idx)).toInt().coerceIn(0, cached.size)
-            val available = cached.size - skip
-            val want = if (dataSpec.length == C.LENGTH_UNSET.toLong()) available.toLong()
-                       else minOf(available.toLong(), dataSpec.length)
-            cacheBytes = ByteArrayInputStream(cached, skip, want.toInt())
-            cacheRemaining = want
-            TvLog.add("CACHE", "HIT key=$key idx=$idx bytes=$want (saved mobile data)")
-            return want
+        val opened = openChunkAt(currentPos, isContinuation = false)
+        if (!opened) {
+            streamRemaining = 0L
+            return 0L
         }
-
-        // Fetch the full aligned chunk so subsequent seeks inside it are also cached.
-        val start = cache.chunkStart(idx)
-        val skip = (dataSpec.position - start).toInt()
-        var end = start + MediaChunkCache.CHUNK - 1L
-        if (totalHint > 0L) end = minOf(end, totalHint - 1L)
-        if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            end = minOf(end, dataSpec.position + dataSpec.length - 1L)
+        // Always return the true remaining stream length (or LENGTH_UNSET), never the 256 KB
+        // chunk cap, so ExoPlayer never treats the end of chunk 0 as EOF of the whole file.
+        streamRemaining = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() && totalHint > 0L ->
+                minOf(dataSpec.length, (totalHint - dataSpec.position).coerceAtLeast(0L))
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            totalHint > 0L -> (totalHint - dataSpec.position).coerceAtLeast(0L)
+            else -> C.LENGTH_UNSET.toLong()
         }
-        val alignedLen = (end - start + 1L).coerceAtLeast(1L)
-        val spec = dataSpec.buildUpon().setPosition(start).setLength(alignedLen).build()
-        val netLen = network.open(spec)
-        tee = ChunkTee(cache, key, idx, totalHint, start, end)
-        // Consume skipped prefix into the cache too (so the chunk stays contiguous).
-        var left = skip
-        val buf = ByteArray(16 * 1024)
-        while (left > 0) {
-            val t0 = System.nanoTime()
-            val n = network.read(buf, 0, minOf(left, buf.size))
-            if (n == C.RESULT_END_OF_INPUT || n <= 0) break
-            tee!!.write(buf, 0, n)
-            LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
-            left -= n
-        }
-        val result = (netLen - skip).coerceAtLeast(0L)
-        TvLog.add("CACHE", "MISS key=$key idx=$idx fetch=$alignedLen return=$result")
-        return result
+        return streamRemaining
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        cacheBytes?.let { cb ->
-            if (cacheRemaining == 0L) return C.RESULT_END_OF_INPUT
-            val n = cb.read(buffer, offset, minOf(length.toLong(), cacheRemaining).toInt())
-            if (n <= 0) return C.RESULT_END_OF_INPUT
-            cacheRemaining -= n
-            return n
+        if (cacheKey == null) return network.read(buffer, offset, length)
+        while (true) {
+            if (streamRemaining == 0L) return C.RESULT_END_OF_INPUT
+            val want = if (streamRemaining == C.LENGTH_UNSET.toLong()) length
+            else minOf(length.toLong(), streamRemaining).toInt()
+            if (want <= 0) return C.RESULT_END_OF_INPUT
+
+            val cb = cacheBytes
+            if (cb != null) {
+                if (cacheRemaining > 0L) {
+                    val n = cb.read(buffer, offset, minOf(want.toLong(), cacheRemaining).toInt())
+                    if (n > 0) {
+                        cacheRemaining -= n
+                        currentPos += n
+                        if (streamRemaining != C.LENGTH_UNSET.toLong()) streamRemaining -= n
+                        return n
+                    }
+                }
+                cacheBytes = null
+                cacheRemaining = 0L
+                if (totalHint > 0L && currentPos >= totalHint) return C.RESULT_END_OF_INPUT
+                if (!openChunkAt(currentPos, isContinuation = true)) return C.RESULT_END_OF_INPUT
+                continue
+            }
+
+            val t = tee ?: return C.RESULT_END_OF_INPUT
+            val t0 = System.nanoTime()
+            val n = network.read(buffer, offset, want)
+            if (n > 0) {
+                t.write(buffer, offset, n)
+                LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
+                chunkBytesRead += n
+                currentPos += n
+                if (streamRemaining != C.LENGTH_UNSET.toLong()) streamRemaining -= n
+                return n
+            }
+            val expectedInChunk = (chunkEnd - chunkStart + 1L).coerceAtLeast(0L)
+            val isStreamEof = (totalHint > 0L && currentPos >= totalHint) ||
+                (expectedInChunk > 0L && chunkBytesRead < expectedInChunk)
+            t.finish(eof = isStreamEof)
+            tee = null
+            network.close()
+            if (isStreamEof) return C.RESULT_END_OF_INPUT
+            if (!openChunkAt(currentPos, isContinuation = true)) return C.RESULT_END_OF_INPUT
         }
-        val t = tee ?: return network.read(buffer, offset, length)
-        val t0 = System.nanoTime()
-        val n = network.read(buffer, offset, length)
-        if (n > 0) {
-            t.write(buffer, offset, n)
-            LinkMeter.sample(n.toLong(), (System.nanoTime() - t0) / 1_000_000L)
-        } else if (n == C.RESULT_END_OF_INPUT) t.finish(eof = true)
-        return n
     }
 
     override fun getUri(): Uri? = uri ?: network.uri
@@ -330,6 +427,14 @@ class CachedStreamDataSource(
         tee = null
         cacheBytes = null
         cacheRemaining = 0L
+        baseSpec = null
+        cacheKey = null
+        totalHint = -1L
+        currentPos = 0L
+        streamRemaining = C.LENGTH_UNSET.toLong()
+        chunkStart = 0L
+        chunkEnd = 0L
+        chunkBytesRead = 0L
         uri = null
         network.close()
     }
@@ -346,7 +451,9 @@ class CachedStreamDataSource(
         private var offset = start
 
         fun write(buffer: ByteArray, offset: Int, length: Int) {
-            if (this.offset + length <= end + 1L) acc.write(buffer, offset, length)
+            val space = (end + 1L - this.offset).coerceAtLeast(0L)
+            val take = minOf(length.toLong(), space).toInt()
+            if (take > 0) acc.write(buffer, offset, take)
             this.offset += length
         }
 
