@@ -68,7 +68,7 @@ object MediaDownloader {
             val resp = try {
                 active.newCall(req).execute()
             } catch (e: Exception) {
-                if (active !== tls12Client && (TricklenetNet.isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+                if (active !== tls12Client && TricklenetNet.isTlsOrHandshakeTimeout(e)) {
                     TricklenetNet.preferTls12 = true
                     TvLog.add("DOWNLOAD", "TLS fallback -> TLS 1.2 (${e.javaClass.simpleName})")
                     tls12Client.newCall(req).execute()
@@ -235,6 +235,11 @@ object MediaDownloader {
                     } catch (e: java.io.IOException) {
                         val code = (e as? HttpFailure)?.code ?: -1
                         val host = (e as? HttpFailure)?.host ?: "?"
+                        // Exact 256 KB multiple on an un-sized stream hits 416 at real EOF.
+                        if (code == 416 && clen <= 0L && written > 0L) {
+                            clen = written
+                            break
+                        }
                         TvLog.add("DOWNLOAD", "attempt $attempt http=$code host=$host range=$rangeHdr: ${e.message?.take(80)}")
                         if (code == 403 || code == 410 || code in 300..399 || code == -1) {
                             triedEdges += currentUrl
@@ -387,7 +392,8 @@ object MediaDownloader {
                 file = primary.absolutePath,
                 sizeBytes = total + if (transcriptFile.isNotBlank()) File(transcriptFile).length() else 0L,
                 createdAt = System.currentTimeMillis(),
-                sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+                sourceUrl = if (videoId.startsWith("http://") || videoId.startsWith("https://")) videoId
+                    else "https://www.youtube.com/watch?v=$videoId",
                 tier = tierLabel +
                     (if (audioFile != null && videoFile != null) " • +audio" else "") +
                     (if (transcriptFile.isNotBlank()) " • +text" else ""),

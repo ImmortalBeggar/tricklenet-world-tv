@@ -32,7 +32,7 @@ object LinkMeter {
         if (k < 0f) return null
         return when {
             k >= 1_200f && (currentPreset != "Normal" || audioOnly) ->
-                "⚡ Fast link (~${k.toInt()} kbps) — switch to Normal (360p)?" to "Normal"
+                "⚡ Fast link (~${k.toInt()} kbps) — switch to Normal mode (144p direct)?" to "Normal"
             k in 1f..45f && currentPreset in listOf("Normal", "2G") ->
                 "🐢 Slow link (~${k.toInt()} kbps) — switch to Tricklenet 💦 (max saver)?" to "Tricklenet 💦"
             else -> null

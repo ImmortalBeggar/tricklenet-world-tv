@@ -44,7 +44,7 @@ class MediaChunkCache(context: Context) {
         if (url.isBlank()) return null
         val u = runCatching { Uri.parse(url) }.getOrNull()
         val pathLower = u?.path.orEmpty().lowercase()
-        if (pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u")) return null
+        if (pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u") || url.contains(".m3u8", ignoreCase = true)) return null
         val ident = if (u != null && (u.scheme == "http" || u.scheme == "https")) {
             val itag = u.getQueryParameter("itag")
             if (itag != null) {
@@ -52,8 +52,8 @@ class MediaChunkCache(context: Context) {
                 val clen = u.getQueryParameter("clen") ?: ""
                 "$itag|$mime|$clen"
             } else {
-                // No itag (mirror / direct links): key on stable path + id, not on expiring query tokens.
-                "u|${u.path.orEmpty()}|${u.getQueryParameter("id").orEmpty()}"
+                // No itag (mirror / HLS segments / direct links): include query so distinct segments don't collide.
+                "u|${u.host.orEmpty()}|${u.path.orEmpty()}|${u.query.orEmpty()}"
             }
         } else url
         val raw = listOf(videoIdHint.orEmpty(), ident).joinToString("|")
@@ -223,6 +223,7 @@ class MediaChunkCache(context: Context) {
     }
 
     private var lastEvict = 0L
+    @Synchronized
     private fun evictIfNeeded() {
         val now = System.currentTimeMillis()
         if (now - lastEvict < 10_000L) return
@@ -230,12 +231,14 @@ class MediaChunkCache(context: Context) {
         val dirs = root.listFiles()?.toList().orEmpty()
         var used = dirs.sumOf { d -> d.listFiles()?.sumOf { it.length() } ?: 0L }
         if (used <= MAX_BYTES) return
-        val ordered = dirs.map { d -> d to (readMeta(d).lastUsed.takeIf { it > 0 } ?: d.lastModified()) }
+        val ordered = dirs.map { d -> d to (synchronized(lockFor(d.name)) { readMeta(d).lastUsed.takeIf { it > 0 } ?: d.lastModified() }) }
             .sortedBy { it.second }
         for ((d, _) in ordered) {
             if (used <= MAX_BYTES * 3 / 4) break
-            used -= d.listFiles()?.sumOf { it.length() } ?: 0L
-            d.deleteRecursively()
+            synchronized(lockFor(d.name)) {
+                used -= d.listFiles()?.sumOf { it.length() } ?: 0L
+                d.deleteRecursively()
+            }
             locks.remove(d.name)
         }
         TvLog.add("CACHE", "evicted; size=${sizeBytes()}")
@@ -304,7 +307,7 @@ class CachedStreamDataSource(
         val netLen = try {
             network.open(spec)
         } catch (e: HttpStatusException) {
-            if (e.code == 416 && isContinuation) return false
+            if (e.code == 416 && (isContinuation || pos > 0L)) return false
             throw e
         }
         if (totalHint <= 0L) {

@@ -189,12 +189,21 @@ class DownloadManager(
     fun enqueue(videoId: String, title: String, playable: PlayableSource, tierLabel: String, transcript: String = ""): DownloadJob? {
         if (playable.primaryUrl == null) return null
         val key = "$videoId|$tierLabel|${MediaDownloader.contentLengthFor(playable.primaryUrl!!)}"
-        val existing = synchronized(lock) {
+        val resumed = synchronized(lock) {
             val cur = jobs.value.firstOrNull { it.key == key && it.status != DlStatus.CANCELLED }
-            if (cur != null && (cur.status == DlStatus.RUNNING || cur.status == DlStatus.QUEUED || cur.status == DlStatus.PAUSED)) {
-                return cur
+            when (cur?.status) {
+                DlStatus.RUNNING, DlStatus.QUEUED -> return cur
+                DlStatus.PAUSED -> cur.copy(status = DlStatus.QUEUED, error = "")
+                else -> null
             }
-            cur
+        }
+        if (resumed != null) {
+            synchronized(lock) {
+                jobs.value = listOf(resumed) + jobs.value.filterNot { it.key == key }
+            }
+            schedulePersist(true)
+            pump(resumed.key)
+            return resumed
         }
         val plan = MediaDownloader.planFor(videoId, playable, cache, lib, tierLabel)
         val job = DownloadJob(

@@ -1,8 +1,18 @@
-# Tricklenet World TV 🌍💦📺
+# Tricklenet Planetary TV 🌍🪐📺
 
-`com.tricklenet.tv` — a separate Tricklenet-series Android app (not Planetary Radio) for low-bandwidth YouTube/video access.
+`com.tricklenet.tv` (formerly *Tricklenet World TV*, sister app of *Tricklenet Planetary Radio*) for low-bandwidth YouTube and Internet video access.
 
-## Current v1.0.37 signed release
+## Current v1.0.38 signed release
+- **🪐 Rebranded to Tricklenet Planetary TV**: updated app launcher icon (`mdpi`–`xxxhdpi` standard/round + adaptive `ic_launcher_foreground.png` over `#0B1B2E`) and in-app branding to *Tricklenet Planetary TV* while keeping `com.tricklenet.tv` so existing installs upgrade seamlessly.
+- **🔎 11-character search fix**: bare 11-character ID auto-detection in `VideoRepository.search()` is now gated on `SearchMode.URL` so 11-letter words in `Name` / `Channel` mode (such as `"documentary"`) search properly.
+- **⬇️ Direct URL & HLS download hardening**: non-YouTube URLs get unique download keys and real `sourceUrl` values so `✅ Saved` / queue badges match accurately; `.m3u8` / `.m3u` HLS playlists are blocked from single-file offline download with a clear stream-only message.
+- **🔄 Playback recovery, queue & cache fixes**: `🎧 Audio only` failure recovery awaits `applyPreset("Audio only")` before retrying playback; tapping `🔄` on an `ERROR` result card calls `dl.retry()` directly; `PAUSED` jobs resume on re-enqueue; exact 256 KB boundary EOF on un-sized streams completes cleanly instead of failing with HTTP 416; HLS segment queries are preserved in cache keys; `evictIfNeeded()` is synchronized; progressive mirror streams are no longer duplicated in `adaptiveVideo`; download picker locks Audio on when Video is selected and disables confirming 0 tracks.
+- **🛡️ Concurrency, lifecycle & TLS**: generation-guarded `loading` state and `CancellationException` propagation across overlapping `playItem()` / `doSearch()` / `doWebSearch()` jobs; index-safe keys in `DownloadsTab`; `PlayerView` `onRelease` in `CruiseScreen`; `TricklenetNet` flips `preferTls12` only on TLS/handshake/connect timeouts (not post-handshake read timeouts).
+- **📦 Signed release APK (3,691,843 bytes, v2 scheme, `versionCode 38`)** — built locally via `adev` (`:app:assembleRelease`, minified/shrunk with R8).
+
+SHA-256 (release 1.0.38): `10af13baba8536cddd70dc1c5e2b52f845236a0e7f7c97efc629b330060f6a61`
+
+## Previous v1.0.37 signed release
 - **💥 Fixed post-search playback crash**: restored `<uses-permission android:name="android.permission.WAKE_LOCK" />` (removed in `v1.0.35` while `PlaybackService` used `C.WAKE_MODE_NETWORK`), guarded `setWakeMode` safely, deduplicated search & web-search results + added index-safe Compose `LazyColumn` keys (`itemsIndexed`), detached `PlayerView` cleanly on tab switch (`onRelease`), rethrew coroutine `CancellationException`, and excluded `.m3u8`/`.m3u` manifests from byte-range chunk caching.
 - **⬇️ Direct download from Search & Recents**: added a `⬇️` Download button directly on every `VideoRow` card with live queue progress & `✅ Saved` state, opening the Transcript / Audio / Video picker without interrupting ongoing playback.
 - **✨ Search & Player UX**: added Clear (`✕`) button inside the search box, result count & endpoint badge, inline resolving spinner over the player card, and 1-tap `🔄 Retry play` / `🎧 Audio only` / `⬇️ Download` / `🩺 Doctor` recovery actions on playback errors.
@@ -99,8 +109,8 @@ No background auto-updater, no telemetry/analytics/crash SDKs, no silent quality
 - Help page, About/changelog, and beginner tips added; TV releases link corrected.
 
 ## Installable APK
-- Release: `app/build/outputs/apk/release/app-release.apk` → copied to `/sdcard/Download/TricklenetWorldTV-release-1.0.37.apk` (3,406,267 bytes, SHA-256 `41a1e99d8962ebcfd648a817121b1f2cf3f8365ed4e1534434133759fb785942`).
-- Debug check build (not published): `app/build/outputs/apk/debug/app-debug.apk` (24,478,414 bytes).
+- Release: `app/build/outputs/apk/release/app-release.apk` → copied to `/sdcard/Download/TricklenetPlanetaryTV-release-1.0.38.apk` (3,691,843 bytes, SHA-256 `10af13baba8536cddd70dc1c5e2b52f845236a0e7f7c97efc629b330060f6a61`).
+- Debug check build (not published): `app/build/outputs/apk/debug/app-debug.apk` (25,402,437 bytes).
 
 ## Build
 Can be built locally on-device with `adev` (Ubuntu container with OpenJDK 21 + Android SDK 37) or remotely via `gshell-android-offload`:
@@ -111,6 +121,6 @@ adev './gradlew :app:assembleRelease --console=plain'
 ```
 
 ## Notes
-- Release artifacts are signed with the release keystore (`keystore.properties`, gitignored). Some YouTube links still depend on YouTube edge behavior and on-device egress IP; the app re-resolves and retries once automatically on 403.
+- Release artifacts are signed with the release keystore (`keystore.properties`, gitignored). Some YouTube links still depend on YouTube edge behavior and on-device egress IP; the app re-resolves and retries up to 3 times automatically on 403.
 - Companion relay is the low-bandwidth path: it fetches the **lowest** source quality and re-compresses to 16–36 kbps MPEG-TS (Dial-up/Low/Medium). It still needs a second device for real LAN testing.
 - No background auto-updater. Update check opens the releases page only.

@@ -219,6 +219,7 @@ fun CruiseScreen(
                             }
                         },
                         update = { it.player = exo },
+                        onRelease = { it.player = null },
                         modifier = Modifier.fillMaxSize()
                     )
                     if (!wantsPlay) {

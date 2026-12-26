@@ -96,8 +96,9 @@ internal object TricklenetNet {
 
     fun isYouTubeHost(host: String?): Boolean {
         val h = host?.lowercase() ?: return false
-        return h.endsWith("youtube.com") || h.endsWith("googlevideo.com") ||
-            h.endsWith("ytimg.com") || h.endsWith("youtu.be")
+        return listOf("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be").any { d ->
+            h == d || h.endsWith(".$d")
+        }
     }
 
     fun isTlsOrHandshakeTimeout(e: Throwable): Boolean {
@@ -134,7 +135,7 @@ internal object TricklenetNet {
         return try {
             first.newCall(req).execute().use(block)
         } catch (e: Exception) {
-            if (first !== tls12 && (isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+            if (first !== tls12 && isTlsOrHandshakeTimeout(e)) {
                 preferTls12 = true
                 TvLog.add(tag, "TLS fallback -> TLS 1.2 (${e.javaClass.simpleName})")
                 tls12.newCall(req).execute().use(block)
@@ -299,7 +300,7 @@ class TricklenetOkHttpDataSource(
                 try { resp?.close() } catch (_: Exception) {}
                 lastCode = if (lastCode > 0) lastCode else -1
                 TvLog.add("PLAYER", "open exception ${e.javaClass.simpleName}: ${e.message?.take(80)}")
-                if (activeClient !== tls12Client && (TricklenetNet.isTlsOrHandshakeTimeout(e) || e is java.net.SocketTimeoutException)) {
+                if (activeClient !== tls12Client && TricklenetNet.isTlsOrHandshakeTimeout(e)) {
                     TricklenetNet.preferTls12 = true
                     TvLog.add("PLAYER", "TLS fallback -> TLS 1.2")
                     continue
@@ -904,7 +905,9 @@ class VideoRepository(private val context: Context) {
             if (u.isNotBlank()) captions.add(CaptionTrack(s.optString("code"), s.optString("name", s.optString("code")), u))
         }
         val bestProg = progs.minByOrNull { it.bitrate + it.height * 1000 }
-        val allVideo = (vids + progs).sortedBy { it.bitrate }
+        // Keep adaptiveVideo strictly video-only (matches parseInnertubePlayer) so progressive
+        // muxed streams are never double-fetched via MergingMediaSource.
+        val allVideo = vids.sortedBy { it.bitrate }
         val progUrl = bestProg?.url ?: hls
         val isMuxed = bestProg != null || (hls != null && vids.isEmpty())
         if (progUrl == null && allVideo.isEmpty() && auds.isEmpty()) return null
@@ -969,7 +972,7 @@ class VideoRepository(private val context: Context) {
         val bestProg = progs.minByOrNull { it.height }
         val progUrl = bestProg?.url ?: hls
         val isMuxed = bestProg != null || hls != null
-        val allVideo = (vids + progs).sortedBy { it.bitrate }
+        val allVideo = vids.sortedBy { it.bitrate }
         if (progUrl == null && allVideo.isEmpty() && auds.isEmpty()) return null
         val pubSec = o.optLong("published", 0L)
         val pubText = o.optString("publishedText", "")
@@ -1740,9 +1743,11 @@ class VideoRepository(private val context: Context) {
         if (q.isBlank()) return@withContext emptyList()
         searchLogText = ""
 
-        // Direct URL / YouTube ID detection (even if the user left SearchMode on Name).
+        // Direct URL / YouTube URL detection. Only treat bare 11-char tokens as YouTube IDs in
+        // URL mode so 11-letter words in Name/Channel mode (e.g. "documentary") still search.
         val maybeYtId = extractVideoId(q)
-        if (mode == SearchMode.URL || (maybeYtId != null && (q.contains("youtube", true) || q.contains("youtu.be", true) || q.length == 11))) {
+        val looksLikeYtUrl = maybeYtId != null && (q.contains("youtube", true) || q.contains("youtu.be", true))
+        if (mode == SearchMode.URL || looksLikeYtUrl) {
             if (maybeYtId != null) {
                 val item = fetchOembedItem(maybeYtId) ?: VideoItem(
                     maybeYtId, "Video $maybeYtId", "", "",
@@ -1751,7 +1756,7 @@ class VideoRepository(private val context: Context) {
                 return@withContext listOf(item)
             }
             if (q.startsWith("http://") || q.startsWith("https://")) {
-                return@withContext listOf(VideoItem("direct", q.substringAfterLast('/').ifBlank { "Direct video" }, "Direct URL", "", null, q))
+                return@withContext listOf(VideoItem(q, q.substringAfterLast('/').ifBlank { "Direct video" }, "Direct URL", "", null, q))
             }
         }
 
@@ -2264,7 +2269,7 @@ class VideoRepository(private val context: Context) {
     }
 
     fun exportDebugReport(appVersion: String = ""): String = buildString {
-        appendLine("Tricklenet World TV debug report ${appVersion}")
+        appendLine("Tricklenet Planetary TV debug report ${appVersion}")
         appendLine("time=${java.util.Date()}")
         appendLine("resolve=${resolveDiagnostics()}")
         appendLine()

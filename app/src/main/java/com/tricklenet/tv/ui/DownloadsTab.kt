@@ -3,7 +3,7 @@ package com.tricklenet.tv.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -64,7 +64,7 @@ internal fun DownloadsTab(
                 }
             }
         }
-        items(active, key = { it.key }) { job ->
+        itemsIndexed(active, key = { idx, job -> "dlact:$idx:${job.key}" }) { _, job ->
             DlSectionCard(job.title.ifBlank { "Video ${job.videoId}" }) {
                 val badge = when (job.status) {
                     DlStatus.RUNNING -> "⬇️ Downloading"
@@ -128,7 +128,7 @@ internal fun DownloadsTab(
                 }
             }
         }
-        items(saved, key = { it.id }) { item ->
+        itemsIndexed(saved, key = { idx, item -> "dlsav:$idx:${item.id}" }) { _, item ->
             val textOnly = item.file.endsWith(".txt", ignoreCase = true)
             DlSectionCard(item.title) {
                 Text("${if (textOnly) "📄 Transcript" else if (item.isAudio) "🎧 Audio" else "📺 Video"} • ${item.tier} • ${dlFormatBytes(item.sizeBytes)}",

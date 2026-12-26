@@ -122,8 +122,10 @@ class HomeActivity : ComponentActivity() {
     private var autoRetryCount = 0
     private var playJob: Job? = null
     private var playGeneration = 0
+    private var searchJob: Job? = null
+    private var searchGeneration = 0
     private var playerListener: Player.Listener? = null
-    private var nowTitle: String = "Tricklenet World TV"
+    private var nowTitle: String = "Tricklenet Planetary TV"
     private var nowDetail: String = ""
     private var tts: TextToSpeech? = null
     private var ttsChunks: List<String> = emptyList()
@@ -395,7 +397,7 @@ class HomeActivity : ComponentActivity() {
             var cruiseStart by remember { mutableStateOf(0) }
             var pendingDownloadTarget by remember { mutableStateOf<VideoItem?>(null) }
             var downloadStayOnCurrentTab by remember { mutableStateOf(false) }
-            var preparingDownloadId by remember { mutableStateOf<String?>(null) }
+            var preparingDownloadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
             var dlWantText by remember { mutableStateOf(true) }
             var dlWantAudio by remember { mutableStateOf(true) }
             var dlWantVideo by remember { mutableStateOf(false) }
@@ -679,6 +681,7 @@ class HomeActivity : ComponentActivity() {
                                     toast(status)
                                 }
                             } catch (e2: Exception) {
+                                if (e2 is kotlinx.coroutines.CancellationException) throw e2
                                 TvLog.add("PLAY", "retry exception ${e2.javaClass.simpleName}: ${e2.message?.take(120)}")
                                 status = "Play failed: $msg (retry: ${e2.message?.take(80)})"
                                 toast(status)
@@ -688,7 +691,7 @@ class HomeActivity : ComponentActivity() {
                             toast(status)
                         }
                     } finally {
-                        loading = false
+                        if (gen == playGeneration) loading = false
                     }
                 }
             }
@@ -729,20 +732,28 @@ class HomeActivity : ComponentActivity() {
             fun doWebSearch() {
                 val raw = query.trim()
                 if (raw.isBlank()) { toast("Enter a search term"); return }
-                scope.launch {
+                searchGeneration++
+                val sGen = searchGeneration
+                searchJob?.cancel()
+                searchJob = scope.launch {
                     loading = true
                     status = "Searching web for playable video/audio links..."
                     try {
                         val res = repo.searchWebVideoLinks(raw)
+                        if (sGen != searchGeneration) return@launch
                         results = res.playable
                         webPages = res.pages
                         webNote = res.message
                         status = res.message
                         if (res.playable.isEmpty()) toast(res.message)
                     } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        if (sGen != searchGeneration) return@launch
                         status = "Web search failed: ${e.message?.take(120)}"
                         toast(status)
-                    } finally { loading = false }
+                    } finally {
+                        if (sGen == searchGeneration) loading = false
+                    }
                 }
             }
 
@@ -758,13 +769,17 @@ class HomeActivity : ComponentActivity() {
             fun doSearch(q: String = query) {
                 val qq = q.trim()
                 if (qq.isBlank()) { toast("Enter a search query"); return }
-                scope.launch {
+                searchGeneration++
+                val sGen = searchGeneration
+                searchJob?.cancel()
+                searchJob = scope.launch {
                     loading = true
                     hasSearched = true
                     searchDiag = ""
                     status = "Searching..."
                     try {
                         val r = repo.search(qq, searchMode, searchAge)
+                        if (sGen != searchGeneration) return@launch
                         results = r
                         webPages = emptyList()
                         webNote = ""
@@ -778,14 +793,18 @@ class HomeActivity : ComponentActivity() {
                         if (r.isEmpty()) toast("No results — check status/Doctor for details")
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
+                        if (sGen != searchGeneration) return@launch
                         searchDiag = e.message ?: e.javaClass.simpleName
                         status = "Search failed: $searchDiag"
                         toast(status)
                     } finally {
-                        loading = false
+                        if (sGen == searchGeneration) loading = false
                     }
                 }
             }
+
+            fun dlKeyFor(item: VideoItem): String =
+                repo.extractVideoId(item.url) ?: item.url.ifBlank { repo.extractVideoId(item.id) ?: item.id }
 
             fun promptDownload(item: VideoItem, stayOnTab: Boolean = false) {
                 pendingDownloadTarget = item
@@ -803,11 +822,15 @@ class HomeActivity : ComponentActivity() {
                 wantVideo: Boolean,
                 stayOnTab: Boolean = false,
             ) {
-                val id = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                if (!wantText && !wantAudio && !wantVideo) {
+                    toast("Select at least one track to download")
+                    return
+                }
+                val id = dlKeyFor(item)
                 val title = (if (nowPlaying?.id == item.id && streamTitle.isNotBlank()) streamTitle else item.title)
                     .ifBlank { "Video $id" }
                 scope.launch {
-                    preparingDownloadId = id
+                    preparingDownloadIds = preparingDownloadIds + id
                     status = "Preparing download: ${title.take(36)}…"
                     try {
                         var transcript = if (nowPlaying?.id == item.id) transcriptText else ""
@@ -827,7 +850,8 @@ class HomeActivity : ComponentActivity() {
                                 id = java.util.UUID.randomUUID().toString(),
                                 title = title, file = tf.absolutePath, sizeBytes = tf.length(),
                                 createdAt = System.currentTimeMillis(),
-                                sourceUrl = "https://www.youtube.com/watch?v=$id",
+                                sourceUrl = if (id.startsWith("http://") || id.startsWith("https://")) id
+                                    else "https://www.youtube.com/watch?v=$id",
                                 tier = "Transcript", isAudio = false, transcriptFile = tf.absolutePath,
                             ))
                             toast("📄 Transcript saved offline")
@@ -866,9 +890,16 @@ class HomeActivity : ComponentActivity() {
                             } else ResolutionMode.AUDIO_ONLY,
                         )
                         val playable = repo.resolvePlayable(info, adjusted)
-                        if (playable.primaryUrl == null) {
+                        val pUrl = playable.primaryUrl
+                        if (pUrl == null) {
                             status = if (wantAudio) "No audio-only stream available for this video." else "No video stream found."
                             toast(status)
+                            return@launch
+                        }
+                        val pPath = (Uri.parse(pUrl).path ?: "").lowercase()
+                        if (pPath.endsWith(".m3u8") || pPath.endsWith(".m3u") || pUrl.contains(".m3u8", ignoreCase = true)) {
+                            status = "HLS playlists (.m3u8) cannot be downloaded as single offline files yet — stream them directly."
+                            toast("HLS playlists (.m3u8) are stream-only")
                             return@launch
                         }
                         val tier = if (!wantVideo) "audio" else playable.label.ifBlank { "video" } +
@@ -888,7 +919,7 @@ class HomeActivity : ComponentActivity() {
                         status = "Download prepare failed: ${e.message?.take(120)}"
                         toast(status)
                     } finally {
-                        if (preparingDownloadId == id) preparingDownloadId = null
+                        preparingDownloadIds = preparingDownloadIds - id
                     }
                 }
             }
@@ -1033,7 +1064,7 @@ class HomeActivity : ComponentActivity() {
                         TopAppBar(
                             title = {
                                 Column {
-                                    Text("Tricklenet World TV 🌍💦📺", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                    Text("Tricklenet Planetary TV 🌍🪐📺", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                                     Text("2G-friendly YouTube/Video • series: Tricklenet", fontSize = 11.sp, color = Color(0xFF9FB0C9))
                                 }
                             },
@@ -1231,14 +1262,23 @@ class HomeActivity : ComponentActivity() {
                                     else promptDownload(item, stayOnTab = false)
                                 },
                                 onDownloadItem = { promptDownload(it, stayOnTab = true) },
+                                onRetryDownload = { key -> dl.retry(key); toast("Retrying download…") },
                                 dlJobs = dlJobs,
                                 savedItems = libraryItems,
-                                preparingDownloadId = preparingDownloadId,
+                                preparingDownloadIds = preparingDownloadIds,
                                 lastResolvedUrl = lastResolvedUrl,
                                 repo = repo,
                                 recents = recents,
                                 onPlay = { playItem(it) },
                                 onRetryCurrent = { nowPlaying?.let { playItem(it) } },
+                                onRetryAudioOnly = {
+                                    val target = nowPlaying ?: return@HomeTab
+                                    scope.launch {
+                                        repo.applyPreset("Audio only")
+                                        status = "Mode: Audio only"
+                                        playItem(target)
+                                    }
+                                },
                                 onOpenDoctor = { tab = Tab.DOCTOR },
                                 onStartCruise = { startCruise() },
                                 onStopPlayback = {
@@ -1269,9 +1309,10 @@ class HomeActivity : ComponentActivity() {
                                 onClearHistory = { scope.launch { repo.clearHistory(); toast("History cleared") } },
                                 onPlay = { playItem(it) },
                                 onDownload = { promptDownload(it, stayOnTab = true) },
+                                onRetryDownload = { key -> dl.retry(key); toast("Retrying download…") },
                                 dlJobs = dlJobs,
                                 savedItems = libraryItems,
-                                preparingDownloadId = preparingDownloadId,
+                                preparingDownloadIds = preparingDownloadIds,
                                 repo = repo,
                                 onStartCruise = { startCruise() },
                                 onOpenPage = { url ->
@@ -1508,10 +1549,18 @@ class HomeActivity : ComponentActivity() {
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = dlWantAudio, onCheckedChange = { dlWantAudio = it })
+                                    Checkbox(
+                                        checked = dlWantAudio,
+                                        enabled = !dlWantVideo,
+                                        onCheckedChange = { dlWantAudio = it },
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("🎵 Audio only", fontSize = 13.sp)
-                                        Text("Compact Opus/audio stream — never pulls video bytes", fontSize = 10.sp, color = Color(0xFF9FB0C9))
+                                        Text(
+                                            if (dlWantVideo) "Included automatically with video" else "Compact Opus/audio stream — never pulls video bytes",
+                                            fontSize = 10.sp,
+                                            color = Color(0xFF9FB0C9),
+                                        )
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1527,10 +1576,13 @@ class HomeActivity : ComponentActivity() {
                             }
                         },
                         confirmButton = {
-                            TextButton(onClick = {
-                                pendingDownloadTarget = null
-                                startDownload(target, dlWantText, dlWantAudio, dlWantVideo, stayOnTab = downloadStayOnCurrentTab)
-                            }) { Text("Download") }
+                            TextButton(
+                                enabled = dlWantText || dlWantAudio || dlWantVideo,
+                                onClick = {
+                                    pendingDownloadTarget = null
+                                    startDownload(target, dlWantText, dlWantAudio, dlWantVideo, stayOnTab = downloadStayOnCurrentTab)
+                                }
+                            ) { Text("Download") }
                         },
                         dismissButton = { TextButton(onClick = { pendingDownloadTarget = null }) { Text("Cancel") } }
                     )
@@ -1661,14 +1713,16 @@ private fun HomeTab(
     downloadProgress: String,
     onDownload: () -> Unit,
     onDownloadItem: (VideoItem) -> Unit,
+    onRetryDownload: (String) -> Unit,
     dlJobs: List<DownloadJob>,
     savedItems: List<LibraryItem>,
-    preparingDownloadId: String?,
+    preparingDownloadIds: Set<String>,
     lastResolvedUrl: String,
     repo: VideoRepository,
     recents: List<VideoItem>,
     onPlay: (VideoItem) -> Unit,
     onRetryCurrent: () -> Unit,
+    onRetryAudioOnly: () -> Unit,
     onOpenDoctor: () -> Unit,
     onStartCruise: () -> Unit,
     onStopPlayback: () -> Unit,
@@ -1685,6 +1739,9 @@ private fun HomeTab(
     }
     // True fullscreen is rendered at the Activity root (outside Scaffold), so no fullscreen
     // branch belongs here. setFullscreen(true) uses sensor-driven orientation.
+    val savedIds = remember(savedItems) {
+        savedItems.flatMap { listOfNotNull(repo.extractVideoId(it.sourceUrl), it.sourceUrl.takeIf { s -> s.isNotBlank() }, it.id) }.toSet()
+    }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1834,7 +1891,7 @@ private fun HomeTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             ActionPill("🔄 Retry play", onRetryCurrent)
-                            if (!audioOnly) ActionPill("🎧 Audio only", { onApplyPreset("Audio only"); onRetryCurrent() })
+                            if (!audioOnly) ActionPill("🎧 Audio only", onRetryAudioOnly)
                             ActionPill("⬇️ Download", onDownload)
                             ActionPill("🩺 Doctor", onOpenDoctor)
                         }
@@ -1978,19 +2035,21 @@ private fun HomeTab(
         if (recents.isEmpty()) {
             item { Text("No recent videos yet. Search and play something.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
         } else {
-            val savedIds = savedItems.flatMap { listOfNotNull(repo.extractVideoId(it.sourceUrl), it.sourceUrl.takeIf { s -> s.isNotBlank() }, it.id) }.toSet()
             itemsIndexed(recents.take(10), key = { idx, it -> "rec:$idx:${it.id}:${it.url}" }) { _, item ->
-                val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                val vid = repo.extractVideoId(item.url) ?: item.url.ifBlank { repo.extractVideoId(item.id) ?: item.id }
                 val dlJob = dlJobs.firstOrNull {
                     it.videoId == vid && it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED
                 }
                 VideoRow(
                     item = item,
                     onPlay = { onPlay(item) },
-                    onDownload = { onDownloadItem(item) },
+                    onDownload = {
+                        if (dlJob?.status == DlStatus.ERROR) onRetryDownload(dlJob.key)
+                        else onDownloadItem(item)
+                    },
                     activeDownload = dlJob,
                     isSaved = vid in savedIds || item.url in savedIds,
-                    isPreparingDownload = preparingDownloadId == vid,
+                    isPreparingDownload = vid in preparingDownloadIds,
                 )
             }
         }
@@ -2130,7 +2189,7 @@ private fun LibraryTab(
                 }
             }
             if (activeJobs.isEmpty()) {
-                item { Text("No active downloads. Play a video, then tap “⬇️ Download this video to Library” on the Home tab.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+                item { Text("No active downloads. Tap ⬇️ on any Search result or on Home to save offline.", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
                 itemsIndexed(activeJobs, key = { idx, j -> "job:$idx:${j.key}" }) { _, j ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
@@ -2165,7 +2224,7 @@ private fun LibraryTab(
                 }
             }
             if (items.isEmpty()) {
-                item { Text("No downloads yet. Play a video, then tap “⬇️ Download this video to Library” on the Home tab (or Save a Companion stream from the Companion tab).", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
+                item { Text("No downloads yet. Tap ⬇️ on any Search result or on Home (or Save a Companion stream from the Companion tab).", fontSize = 12.sp, color = Color(0xFF9FB0C9)) }
             } else {
                 itemsIndexed(items, key = { idx, d -> "saved:$idx:${d.id}" }) { _, d ->
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF16233A)), shape = RoundedCornerShape(12.dp)) {
@@ -2308,9 +2367,10 @@ private fun SearchTab(
     onClearHistory: () -> Unit,
     onPlay: (VideoItem) -> Unit,
     onDownload: (VideoItem) -> Unit,
+    onRetryDownload: (String) -> Unit,
     dlJobs: List<DownloadJob>,
     savedItems: List<LibraryItem>,
-    preparingDownloadId: String?,
+    preparingDownloadIds: Set<String>,
     repo: VideoRepository,
     onOpenPage: (String) -> Unit,
     onStartCruise: () -> Unit,
@@ -2423,17 +2483,20 @@ private fun SearchTab(
             }
         } else {
             itemsIndexed(results, key = { idx, item -> "res:$idx:${item.id}:${item.url}" }) { _, item ->
-                val vid = repo.extractVideoId(item.url) ?: repo.extractVideoId(item.id) ?: item.id
+                val vid = repo.extractVideoId(item.url) ?: item.url.ifBlank { repo.extractVideoId(item.id) ?: item.id }
                 val dlJob = dlJobs.firstOrNull {
                     it.videoId == vid && it.status != DlStatus.DONE && it.status != DlStatus.CANCELLED
                 }
                 VideoRow(
                     item = item,
                     onPlay = { onPlay(item) },
-                    onDownload = { onDownload(item) },
+                    onDownload = {
+                        if (dlJob?.status == DlStatus.ERROR) onRetryDownload(dlJob.key)
+                        else onDownload(item)
+                    },
                     activeDownload = dlJob,
                     isSaved = vid in savedIds || item.url in savedIds,
-                    isPreparingDownload = preparingDownloadId == vid,
+                    isPreparingDownload = vid in preparingDownloadIds,
                 )
             }
         }
@@ -2750,7 +2813,7 @@ private fun HelpTab() {
             Text("Use the 🗓️ Video age filter to show only videos uploaded in the past hour, today, this week, month or year — handy for fresh news.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
         } }
         item { SectionCard("2. Play it (low-data)") {
-            Text("Tap a result. The app picks the smallest stream for your preset. “⬇️ Download” in the player saves the exact stream you are playing to Library so you can watch again offline.")
+            Text("Tap a result. The app picks the smallest stream for your preset. Tap ⬇️ on any Search result card or on Home to save audio, video, or transcript offline.")
             Text("Audio-only toggle in ⚙️ Modes saves the most data. Speed and frame skip are also there.", fontSize = 12.sp, color = Color(0xFFD7E2F2))
         } }
         item { SectionCard("3. Read instead of watch") {
@@ -2808,10 +2871,17 @@ private fun AboutTab() {
         }.getOrDefault(0L)
     }
     LazyColumn(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { Text("About Tricklenet World TV 🌍💦📺", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC)) }
+        item { Text("About Tricklenet Planetary TV 🌍🪐📺", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF7DD3FC)) }
         item { SectionCard("Version") {
             Text("Version $versionName  (build $versionCode)", fontWeight = FontWeight.SemiBold)
             Text("Package: com.tricklenet.tv • Series: Tricklenet", fontSize = 12.sp, color = Color(0xFF9FB0C9))
+        } }
+        item { SectionCard("Fixed in 1.0.38") {
+            Text("• 🪐 Rebranded to Tricklenet Planetary TV with the new planetary network launcher icon.")
+            Text("• 🔎 11-letter search fix: words like 'documentary' in Name/Channel mode now search properly instead of being treated as YouTube video IDs (bare IDs require URL mode).")
+            Text("• ⬇️ Direct URL & HLS downloads: non-YouTube URLs get unique download IDs, real sourceUrl tracking for Saved badges, and HLS (.m3u8) links are clearly kept stream-only instead of saving broken text files.")
+            Text("• 🔄 Queue & recovery polish: Audio-only failure recovery applies its preset before retrying; Search/Recents 🔄 button retries failed jobs directly; PAUSED jobs resume on enqueue; exact 256 KB EOF on un-sized streams no longer 416-fails; HLS segments won't collide in cache.")
+            Text("• 🛡️ Concurrency & lifecycle: guarded loading spinners across overlapping searches/switches, index-safe DownloadsTab keys, Cruise PlayerView detach, and scoped TLS 1.2 fallback (only on TLS/handshake timeouts, not normal reads).")
         } }
         item { SectionCard("Fixed in 1.0.37") {
             Text("• 💥 Fixed post-search playback crash: restored Android WAKE_LOCK permission required by ExoPlayer's C.WAKE_MODE_NETWORK, deduplicated search/web results + added index-safe Compose LazyColumn keys, detached PlayerView cleanly on tab switch, and skipped chunk-caching .m3u8 playlists.")
@@ -3228,7 +3298,7 @@ private fun AboutTab() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             val ch = NotificationChannel(TV_NOTIF_CHANNEL, "Playback", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Tricklenet World TV playback controls"
+                description = "Tricklenet Planetary TV playback controls"
                 setShowBadge(false)
             }
             nm?.createNotificationChannel(ch)
@@ -3298,7 +3368,7 @@ private fun openInVlc(context: android.content.Context, url: String): Boolean {
             val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
                 setPackage(pkg)
                 setDataAndTypeAndNormalize(uri, "video/*")
-                putExtra("title", "Tricklenet World TV")
+                putExtra("title", "Tricklenet Planetary TV")
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
@@ -3308,7 +3378,7 @@ private fun openInVlc(context: android.content.Context, url: String): Boolean {
             val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
                 setPackage(pkg)
                 data = uri
-                putExtra("title", "Tricklenet World TV")
+                putExtra("title", "Tricklenet Planetary TV")
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
